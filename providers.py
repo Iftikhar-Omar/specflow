@@ -101,10 +101,29 @@ class Budget:
         return d
 
 
-def check_url(url):
+# Hosts an API key may be sent to without an explicit opt-in (F-13). Anything else needs "trusted_host": true in the
+# profile (or SPECFLOW_TRUSTED_HOSTS=host1,host2), so a typo or a planted config cannot ship your key elsewhere.
+KNOWN_HOSTS = {
+    "api.anthropic.com", "api.openai.com", "api.deepseek.com", "openrouter.ai", "api.mistral.ai", "api.groq.com",
+    "generativelanguage.googleapis.com", "api.together.xyz", "api.fireworks.ai",
+    # Alibaba Cloud Model Studio (Qwen): Token Plan, Coding Plan and pay-as-you-go endpoints
+    "token-plan.ap-southeast-1.maas.aliyuncs.com", "token-plan.cn-beijing.maas.aliyuncs.com",
+    "coding-intl.dashscope.aliyuncs.com", "coding.dashscope.aliyuncs.com",
+    "dashscope-intl.aliyuncs.com", "dashscope.aliyuncs.com",
+}
+
+
+def check_url(url, trusted=False):
     u = urlsplit(url)
-    if not (u.scheme == "https" or (u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost"))):
+    host = (u.hostname or "").lower()
+    if u.scheme == "http" and host in ("127.0.0.1", "localhost"):
+        return
+    if u.scheme != "https":
         raise ProviderError("Provider URL must be https (http only for localhost)")
+    extra = {h.strip().lower() for h in os.environ.get("SPECFLOW_TRUSTED_HOSTS", "").split(",") if h.strip()}
+    if not (trusted or host in KNOWN_HOSTS or host in extra or host.endswith(".maas.aliyuncs.com")):
+        raise ProviderError(f"Provider host {host!r} is not a known model API. If it is yours, add \"trusted_host\": true "
+                            "to the profile (or list it in SPECFLOW_TRUSTED_HOSTS); your API key would be sent there.")
 
 
 def post_json(url, headers, body, timeout, backoff, cancel=None):
@@ -130,8 +149,9 @@ def post_json(url, headers, body, timeout, backoff, cancel=None):
 
 
 class _ApiProvider:
-    def __init__(self, key, model, price_in, price_out, budget, url, timeout, backoff, tag):
-        check_url(url)
+    def __init__(self, key, model, price_in, price_out, budget, url, timeout, backoff, tag, trusted=False, max_calls=None):
+        check_url(url, trusted)
+        self.max_calls, self.calls, self._calls_lock = max_calls, 0, threading.Lock()
         if not all(math.isfinite(float(x)) and float(x) >= 0 for x in (price_in, price_out)):
             raise ProviderError("Prices must be finite, non-negative numbers")
         self._key, self.model, self.url, self.tag = key, model, url, tag
@@ -142,6 +162,10 @@ class _ApiProvider:
 
     def _call(self, system, prompt, max_tokens, send):
         """Reserve, send, settle. Missing usage is billed at the reserved estimate, never as free."""
+        with self._calls_lock:   # plan quotas (e.g. a token plan) are counted in calls, not dollars
+            if self.max_calls is not None and self.calls >= int(self.max_calls):
+                raise ProviderError(f"Call limit reached for this profile ({self.max_calls}). Raise max_calls to continue.")
+            self.calls += 1
         est = self._estimate(system, prompt, max_tokens)
         rid = self.budget.admit(est)
         try:
@@ -163,8 +187,8 @@ class AnthropicProvider(_ApiProvider):
     name = "anthropic"
 
     def __init__(self, key, model, price_in, price_out, budget, url="https://api.anthropic.com/v1/messages",
-                 timeout=300, backoff=2.0, tag="default"):
-        super().__init__(key, model, price_in, price_out, budget, url, timeout, backoff, tag)
+                 timeout=300, backoff=2.0, tag="default", trusted=False, max_calls=None):
+        super().__init__(key, model, price_in, price_out, budget, url, timeout, backoff, tag, trusted, max_calls)
 
     def complete(self, system, prompt, cancel=None, max_tokens=16000, **_):
         body = json.dumps({"model": self.model, "max_tokens": max_tokens, "system": system,
@@ -187,9 +211,10 @@ class OpenAICompatProvider(_ApiProvider):
     """Any server speaking the common /chat/completions format (DeepSeek, OpenRouter, local servers…)."""
     name = "openai-compatible"
 
-    def __init__(self, key, model, price_in, price_out, budget, base_url, timeout=300, backoff=2.0, tag="default"):
+    def __init__(self, key, model, price_in, price_out, budget, base_url, timeout=300, backoff=2.0, tag="default",
+                 trusted=False, max_calls=None):
         super().__init__(key, model, price_in, price_out, budget, base_url.rstrip("/") + "/chat/completions",
-                         timeout, backoff, tag)
+                         timeout, backoff, tag, trusted, max_calls)
 
     def complete(self, system, prompt, cancel=None, max_tokens=16000, **_):
         body = json.dumps({"model": self.model, "max_tokens": max_tokens,

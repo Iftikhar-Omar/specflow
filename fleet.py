@@ -27,6 +27,7 @@ import threading
 import time
 
 import codedna
+import compat
 import plan as planlib
 import perfscan
 import resources
@@ -39,16 +40,21 @@ TERMINAL = {"INTEGRATED", "NEEDS_HUMAN"}
 LLM_KINDS = {"spec", "test", "code", "describe", "chartest"}
 MAX_CONTEXT = 60_000
 MAX_OUTPUT = 120_000
+FRAMEWORK_HINT = {  # the runner decides what counts as a test (F-37)
+    "python-test": "The check runs `python -m unittest discover`: write unittest.TestCase classes with test_* methods "
+                   "(pytest-style bare functions are NOT discovered and would run 0 tests). ",
+    "cargo-test": "The check runs `cargo test --test <file>`: an integration test file with #[test] functions. ",
+    "node-test": "The check runs `node --test`: import test from 'node:test' and assert from 'node:assert/strict'. ",
+}
 
 
 def _exec(argv, cwd, env, timeout, cancel=None, keep=20000):
     """Run a check without a shell. Output streams to a temp file (bounded memory); returns (rc, last `keep` chars).
     rc 124 = timed out or cancelled, 127 = tool missing."""
-    kw = {"start_new_session": True} if os.name != "nt" else {"creationflags": 0x200}
     with tempfile.TemporaryFile() as out:
         try:
-            p = subprocess.Popen(argv, cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL, **kw)
+            p = subprocess.Popen(compat.win_argv(argv), cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, **compat.popen_kwargs())
         except FileNotFoundError:
             return 127, f"Tool not found: {argv[0]} (install it, then retry)"
         end, note = time.time() + timeout, ""
@@ -58,8 +64,7 @@ def _exec(argv, cwd, env, timeout, cancel=None, keep=20000):
                 break
             except subprocess.TimeoutExpired:
                 if time.time() > end or (cancel is not None and cancel.is_set()):
-                    with contextlib.suppress(Exception):
-                        os.killpg(p.pid, signal.SIGKILL) if os.name != "nt" else p.kill()
+                    compat.kill_tree(p)   # the whole tree: cargo->rustc, npm->node (F-05)
                     p.wait()
                     rc = 124
                     note = "\nCancelled." if cancel is not None and cancel.is_set() else f"\nTimed out after {timeout}s."
@@ -172,7 +177,7 @@ class Fleet:
                 if stmt.strip():
                     c.execute(stmt)
             c.execute("UPDATE jobs SET status='QUEUED', agent='', log=log||'\nInterrupted; re-queued.' "
-                      "WHERE status IN ('RUNNING','CHECKING','INTEGRATING','WAITING_MANUAL')")
+                      "WHERE status IN ('RUNNING','CHECKING','INTEGRATING')")   # a person holding a prompt keeps it (F-29)
             for col in ("verified INTEGER DEFAULT 1", "snapshot TEXT DEFAULT ''"):
                 with contextlib.suppress(sqlite3.OperationalError):
                     c.execute("ALTER TABLE versions ADD COLUMN " + col)
@@ -201,14 +206,8 @@ class Fleet:
             c.close()
 
     def _git(self, *args, cwd=None, check=True):
-        hooks = self.state_dir / "empty-hooks"
-        hooks.mkdir(exist_ok=True)
-        p = subprocess.run(["git", "-c", f"core.hooksPath={hooks}", "-c", "commit.gpgsign=false",
-                            "-c", "user.name=SpecFlow", "-c", "user.email=specflow@localhost", *args],
-                           cwd=cwd or self.root, capture_output=True, text=True, timeout=120)
-        if check and p.returncode:
-            raise RuntimeError(f"git {args[0]} failed: {(p.stderr or p.stdout).strip()[:800]}")
-        return p.stdout
+        """Project hooks, signing and identity apply (F-02); commits get time for a slow hook (F-38)."""
+        return compat.git(self.root, *args, cwd=cwd or self.root, check=check)
 
     def meta(self, key, default=None):
         with self.db() as c:
@@ -248,6 +247,7 @@ class Fleet:
             if self.integ.exists():  # never delete: keep whatever is there for inspection
                 self.integ.rename(self.integ.with_name(f"integration.broken-{int(time.time())}"))
             self._git("worktree", "add", str(self.integ), BRANCH)
+        compat.provision(self.root, self.integ)   # the project's hook and checks need its gitignored tooling (F-24)
         if self.meta("last_good") is None:
             self.set_meta("last_good", self._git("rev-parse", BRANCH).strip())
 
@@ -259,6 +259,7 @@ class Fleet:
             self._drop_worktree(Path(path))
 
     def _drop_worktree(self, work: Path) -> bool:
+        compat.unprovision(self.root, work)
         if work.exists():
             r = subprocess.run(["git", "worktree", "remove", "--force", str(work)], cwd=self.root,
                                capture_output=True, text=True)
@@ -309,16 +310,31 @@ class Fleet:
                     deps = [f"spec:{f['path']}"] + ([f"test:{f['path']}"] if f["check"] != "none" else [])
                     new.append(("code", f, deps + [f"code:{d}" for d in f["depends_on"] if not files[d]["existing"]]))
         elif phase == "adopt":
+            frozen = compat.immutable_paths(self.integ, [f["path"] for f in files.values() if f["existing"]])
+            style = compat.project_settings(self.root)["header_style"]
+            kept = []
             for f in files.values():
                 if not f["existing"]:
                     continue
-                if codedna.comment_for(f["path"]):
+                if codedna.comment_for(f["path"]) and f["path"] not in frozen and style == "codedna":
                     new.append(("header", f, []))
-                spec_exists = (self.integ / f["spec"]).exists() and not planlib.spec_problems((self.integ / f["spec"]).read_text())
+                spec_file = self.integ / f["spec"]
+                if f.get("spec_existing") and spec_file.exists() and not compat.project_settings(self.root)["rewrite_existing_specs"]:
+                    # The project's own spec: satisfied as it is, even in another template (F-20).
+                    spec_exists = True
+                    if planlib.spec_problems(compat.read_text(spec_file)):
+                        kept.append(f["spec"])
+                else:
+                    spec_exists = spec_file.exists() and not planlib.spec_problems(compat.read_text(spec_file))
                 if not spec_exists:
                     new.append(("describe", f, []))
                 if f["check"] != "none" and f.get("test") and not (self.integ / f["test"]).exists():
                     new.append(("chartest", f, [f"describe:{f['path']}"] if not spec_exists else []))
+            if kept:
+                with self.integrate_lock:
+                    self._append_devlog(f"Adopt kept {len(kept)} existing project spec(s) untouched although they use "
+                                        f"another template: {', '.join(kept[:20])}{' …' if len(kept) > 20 else ''}")
+                    self._commit("DEVLOG: existing specs kept as written", ["DEVLOG.md"])
         else:
             raise ValueError("phase must be specs, tests, code or adopt")
         added = 0
@@ -348,7 +364,12 @@ class Fleet:
 
     def approved(self) -> bool:
         a = self.meta("approved")
-        return isinstance(a, str) and a == self._approval_digest()
+        if not isinstance(a, str):
+            return False
+        try:
+            return a == self._approval_digest()
+        except ValueError:   # no plan yet: nothing can be approved
+            return False
 
     def approve(self, value: bool = True):
         """Approval covers the exact current specs and tests; any later change to them needs a new approval."""
@@ -440,7 +461,7 @@ class Fleet:
         p = self.plan()
         files = {f["path"]: f for f in p["files"]}
         f = files[j["path"]]
-        read = lambda rel: (self.integ / rel).read_text(errors="replace") if rel and (self.integ / rel).exists() else ""
+        read = lambda rel: compat.read_text(self.integ / rel) if rel else ""   # UTF-8, never the locale (F-18)
         st = p["project"]["stack"]
         parts = [f"PROJECT: {p['project'].get('name', '')} — {p['project'].get('summary', '')}",
                  f"STACK: backend {st['backend']}; database {st['database']} (latest stable); frontend {st['frontend']}",
@@ -451,7 +472,7 @@ class Fleet:
         for d in f["depends_on"]:
             sd = read(files[d]["spec"])
             sig = planlib.interface_digest(sd)
-            hdr = codedna.read_header(read(d), d) or ""
+            hdr = codedna.read_header(read(d), d) or codedna.leading_comment(read(d), d) or ""
             upstream.append(f"--- {d} ---\n{hdr}\n{sig.strip()}"[:6000])
         own_spec = read(f["spec"])
         if kind == "spec":
@@ -494,7 +515,9 @@ class Fleet:
             out = f["spec"]
         else:  # chartest
             task = (f"Write characterization tests in {f['test']} that pin down the CURRENT behaviour of the existing file "
-                    "(they must pass now). Use only its public API. Deterministic; no network.")
+                    "(they must pass now). Use only its public API. Deterministic; no network. "
+                    + FRAMEWORK_HINT.get(f["check"], f"The check that runs this file is '{f['check']}'; write tests it discovers. ")
+                    + "Use short, obviously fake fixture values (never strings that look like keys or passwords).")
             parts += ["SPEC:\n" + own_spec, f"CURRENT SOURCE ({f['path']}):\n" + read(f["path"])[:40_000]]
             out = f["test"]
         if upstream:
@@ -516,8 +539,8 @@ class Fleet:
                 f"Reply with exactly:\n=== FILE: {out} ===\n```\n<complete file content>\n```\n=== END ===\n\n" + body), out
 
     def _env(self):
-        env = build_check_env(self.state_dir)
-        if self.rust:
+        env = build_check_env(self.state_dir, self.root)
+        if self.rust and "jobs" not in compat.cargo_settings(self.root):   # a pinned value always wins (F-06)
             env["CARGO_BUILD_JOBS"] = str(os.cpu_count() or 2)
         return env
 
@@ -544,9 +567,10 @@ class Fleet:
         self.active_worktrees.add(str(work))
         try:
             self._git("worktree", "add", "--detach", str(work), BRANCH)
+            compat.provision(self.root, work)
             dest = safe_path(work, out_rel)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(content)
+            compat.write_source(dest, content)
             argv = checks[f["check"]](f["test"])
             with self.check_sem:
                 rc, log = _exec(argv, work, self._env(), self.check_timeout, self.cancel)
@@ -596,9 +620,8 @@ class Fleet:
         try:
             content = extract_file(reply_text, out_rel)
             self.last_try[j["id"]] = content
-            if j["kind"] == "code" and codedna.comment_for(out_rel):
-                f = next(x for x in self.plan()["files"] if x["path"] == j["path"])
-                content = codedna.apply_header(out_rel, content, purpose=f["purpose"], spec=f["spec"], uses=f["depends_on"])
+            if j["kind"] in ("code", "test", "chartest"):
+                content = self._headed(j, out_rel, content)
             ok, log = self._check(j, out_rel, content)
         except (ValueError, RuntimeError) as e:
             ok, log = False, f"Reply rejected: {e}"
@@ -626,20 +649,47 @@ class Fleet:
             self._append_devlog(f"FAILED {j['kind']} `{j['path']}` after {j['attempts']} attempts — likely spec ambiguity: {first}")
             self._commit(f"DEVLOG: {j['kind']} {j['path']} needs founder input", ["DEVLOG.md"])
 
+    def _headed(self, j, out_rel, content):
+        """New code and tests get the project's header style; an existing header is never duplicated (F-04)."""
+        style = compat.project_settings(self.root)["header_style"]
+        if style == "none" or not codedna.comment_for(out_rel) and Path(out_rel).suffix.lower() not in (".css", ".html"):
+            return content
+        if codedna.read_header(content, out_rel) or codedna.leading_comment(content, out_rel):
+            return content
+        f = next(x for x in self.plan()["files"] if x["path"] == j["path"])
+        purpose = f["purpose"] if out_rel == f["path"] else f"Tests for {f['path']}."
+        if style == "file-directory":
+            lines = content.split("\n")
+            i = 1 if lines and lines[0].startswith("#!") else 0
+            return "\n".join(lines[:i]) + ("\n" if i else "") + codedna.file_directory_header(out_rel, purpose) + "\n".join(lines[i:])
+        if out_rel != f["path"]:
+            return content
+        return codedna.apply_header(out_rel, content, purpose=f["purpose"], spec=f["spec"], uses=f["depends_on"])
+
     def _header_job(self, j):
         f = next(x for x in self.plan()["files"] if x["path"] == j["path"])
         src = self.integ / f["path"]
         if not src.exists():
             return self._set(j["id"], status="NEEDS_HUMAN", log="File not found on the integration branch")
-        text = src.read_text(errors="replace")
-        new = codedna.apply_header(f["path"], text, purpose=f["purpose"], spec=f["spec"], uses=f["depends_on"])
+        if compat.immutable_paths(self.integ, [f["path"]]):   # re-checked at run time, not only when queued (F-22)
+            return self._set(j["id"], status="INTEGRATED", agent="mechanical (0 tokens)", attempts=1,
+                             log="Protected file (vendored, migration or byte-verbatim): left untouched.")
+        text, nl = compat.read_source(src)
+        if compat.project_settings(self.root)["header_style"] != "codedna" or codedna.has_foreign_header(text, f["path"]):
+            new = text
+        else:
+            new = codedna.apply_header(f["path"], text, purpose=f["purpose"], spec=f["spec"], uses=f["depends_on"])
+        if new == text:   # nothing to write: no DEVLOG line, no commit, no hook run (F-35)
+            head = self._git("rev-parse", "HEAD", cwd=self.integ).strip()
+            return self._set(j["id"], status="INTEGRATED", agent="mechanical (0 tokens)", attempts=1, commit_id=head,
+                             log="Existing project header preserved byte-for-byte; nothing to commit.")
         self._set(j["id"], agent="mechanical (0 tokens)", status="CHECKING", attempts=1)
         self._integrate(j, {f["path"]: new}, "CodeDNA header written mechanically.")
 
     def _append_devlog(self, line):
         p = self.integ / "DEVLOG.md"
-        old = p.read_text() if p.exists() else "# DEVLOG\n\n"
-        p.write_text(old + ("" if old.endswith("\n") else "\n") + f"- {time.strftime('%Y-%m-%d %H:%M')} {line}\n")
+        old = compat.read_text(p, "# DEVLOG\n\n")
+        compat.write_source(p, old + ("" if old.endswith("\n") else "\n") + f"- {compat.now()} {line}\n")
 
     def _commit(self, msg, paths):
         self._git("add", "--", *[x for x in paths if (self.integ / x).exists()], cwd=self.integ)
@@ -651,18 +701,24 @@ class Fleet:
     def _integrate(self, j, outputs: dict, log):
         with self.integrate_lock:
             self._set(j["id"], status="INTEGRATING")
+            f = next((x for x in self.plan()["files"] if x["path"] == j["path"]), {})
             for rel, content in outputs.items():
+                if (f.get("spec_existing") and rel == f.get("spec")   # never replace an owner-authored spec (F-20)
+                        and not compat.project_settings(self.root)["rewrite_existing_specs"]):
+                    self._set(j["id"], status="NEEDS_HUMAN", agent="", log=log[-18000:] + f"\nRefused: {rel} is the "
+                              "project's own specification; SpecFlow never overwrites it.")
+                    return
                 dest = safe_path(self.integ, rel)
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text(content)
+                compat.write_source(dest, content)   # keeps the file's newline convention; new files get LF (F-18)
             steps = self.integ / "STEPS.md"
             touched = list(outputs)
             label = {"describe": "spec", "chartest": "test"}.get(j["kind"], j["kind"])
             if steps.exists():
-                s = steps.read_text()
+                s = compat.read_text(steps)
                 s2 = s.replace(f"- [ ] {label}: `{j['path']}`", f"- [x] {label}: `{j['path']}`")
                 if s2 != s:
-                    steps.write_text(s2); touched.append("STEPS.md")
+                    compat.write_source(steps, s2); touched.append("STEPS.md")
             self._append_devlog(f"{j['kind']} `{j['path']}` integrated (attempt {j['attempts']}, {j['agent'] or 'manual'}).")
             touched.append("DEVLOG.md")
             commit = self._commit(f"SpecFlow {j['kind']}: {j['path']}", touched) or self._git("rev-parse", "HEAD", cwd=self.integ).strip()
@@ -717,6 +773,16 @@ class Fleet:
         p = self.plan()
         with self.db() as c:
             code_done = c.execute("SELECT COUNT(*) FROM jobs WHERE kind='code' AND status='INTEGRATED'").fetchone()[0]
+            st = {r["id"]: r["status"] for r in c.execute("SELECT id,status FROM jobs")}
+        # New tests are verified to FAIL until their code lands, so a whole-project run in between proves nothing
+        # and would block the batch (F-39, found running pays.bd through SpecFlow).
+        ahead = [f["path"] for f in p["files"] if not f["existing"] and st.get(f"test:{f['path']}") == "INTEGRATED"
+                 and st.get(f"code:{f['path']}") != "INTEGRATED"]
+        if ahead:
+            self._record(head, True, "tests-ahead-of-code", [], "Whole-project suite not run: new tests for "
+                         f"{', '.join(ahead[:10])} intentionally fail until their code is integrated. Each was verified "
+                         "to fail for the right reason. The suite runs after the code phase.")
+            return self.evidence(head)
         has_code = code_done > 0 or any(f["existing"] for f in p["files"])
         suite = planlib.suite_for(self.integ)
         checks = sorted({f["check"] for f in p["files"] if f["check"] in suite})
@@ -771,8 +837,13 @@ class Fleet:
     def _root_clean(self):
         return not self._git("status", "--porcelain", "--untracked-files=all", "--", ".", ":(exclude).factory").strip()
 
-    def accept_batch(self, waive: bool = False) -> dict:
-        """Fast-forward main to the batch, but only with passing evidence for this exact commit (or a recorded waiver)."""
+    def accept_batch(self, waive: bool = False, reason: str = "") -> dict:
+        """Fast-forward main to the batch, but only with passing evidence for this exact commit. Integrating
+        known-failing code needs `waive=True` AND a written reason, which is recorded (F-07)."""
+        reason = " ".join(str(reason or "").split())[:500]
+        if waive and len(reason) < 10:
+            raise ValueError("A risk waiver needs a written reason (at least a sentence): why is merging "
+                             "KNOWN-FAILING code acceptable now?")
         with self.integrate_lock:
             if self.inflight or (self.thread is not None and self.thread.is_alive()):
                 raise ValueError("Wait for running agents to finish (or pause) first")
@@ -792,7 +863,7 @@ class Fleet:
             self._git("merge", "--ff-only", BRANCH)
             if not ev["ok"]:
                 with self.db() as c:
-                    self.event(c, None, "ACCEPTED_WITH_WAIVER", f"{integ[:10]}: founder accepted a batch whose checks failed")
+                    self.event(c, None, "ACCEPTED_WITH_WAIVER", f"{integ[:10]}: KNOWN-FAILING batch integrated. Reason: {reason}")
         p = self.plan()
         owner = {}
         for f in p["files"]:
@@ -827,8 +898,7 @@ class Fleet:
             raise ValueError("Pause agents first")
         with self.integrate_lock:
             main = self._git("rev-parse", "HEAD").strip()
-            r = subprocess.run(["git", "-c", "user.name=SpecFlow", "-c", "user.email=specflow@localhost",
-                                "rebase", main], cwd=self.integ, capture_output=True, text=True)
+            r = subprocess.run(compat.git_argv(self.integ, "rebase", main), cwd=self.integ, capture_output=True, text=True)
             if r.returncode:
                 subprocess.run(["git", "rebase", "--abort"], cwd=self.integ)
                 raise ValueError("Main and the batch changed the same files; accept or revert the batch first")
@@ -842,7 +912,7 @@ class Fleet:
         out = set()
         for f in (plan or {}).get("files", []):
             if f.get("module") == module:
-                out |= {x for x in (f.get("path"), f.get("spec") or planlib.spec_path(f.get("path", "")), f.get("test")) if x}
+                out |= {x for x in (f.get("path"), f.get("spec") or planlib.spec_path(f.get("path", ""), self.integ), f.get("test")) if x}
         return out
 
     def restore_module(self, module: str, version: int):

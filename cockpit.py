@@ -166,8 +166,7 @@ class Cockpit:
             draft["products"] = existing.get("products", []) + [p for p in draft.get("products", []) if p["id"] not in pids]
             draft["adrs"] = existing.get("adrs", []) + draft.get("adrs", [])
         with self.fleet.integrate_lock:
-            written = planlib.materialize(self.fleet.integ, draft, st.get("brief"))
-            self.fleet._git("add", "-A", "--", ".", cwd=self.fleet.integ)
+            written = planlib.materialize(self.fleet.integ, draft, st.get("brief"))   # staged exactly (F-11)
             self.fleet._commit("SpecFlow plan: " + st["brief"].get("title", "project"), written)
         self._save({"stage": "idea", "last": st["brief"].get("title", "")})
         return {"written": len(written), "files": len(draft["files"])}
@@ -186,10 +185,9 @@ class Cockpit:
             raise ValueError("This project already has a SpecFlow plan; use Workflow 1 to extend it")
         with self.fleet.integrate_lock:
             written = planlib.materialize(self.fleet.integ, proposed)
-            self.fleet._git("add", "-A", "--", ".", cwd=self.fleet.integ)
+            # Stage exactly what SpecFlow wrote, never `add -A` (F-11). Header jobs wait for an explicit click.
             self.fleet._commit("SpecFlow: adopt existing project", written)
         q = self.fleet.enqueue("adopt")
-        self.fleet.run_header_jobs()
         return {"files": len(proposed["files"]), "modules": len(proposed["modules"]), "notes": notes, **q}
 
     # ---------- board ----------
@@ -244,7 +242,7 @@ def route(desk, path: str, body: dict):
         "/api/fleet/checkpoint": f.run_checkpoint,
         "/api/fleet/revert": f.revert_to_last_good,
         "/api/fleet/continue": lambda: (f.continue_anyway(), {"ok": True})[1],
-        "/api/fleet/accept": lambda: f.accept_batch(waive=body.get("waive") is True),
+        "/api/fleet/accept": lambda: f.accept_batch(waive=body.get("waive") is True, reason=str(body.get("reason") or "")),
         "/api/fleet/low-memory": lambda: (f.allow_low_memory(body.get("on") is True), {"override": body.get("on") is True})[1],
         "/api/w1/arch-prompt": c.arch_prompt,
         "/api/w1/arch": lambda: c.arch_set(body.get("template"), body.get("pasted")),
@@ -380,7 +378,7 @@ const act=(id,fn)=>$(id).onclick=()=>fn().then(refresh).catch(e=>say(e.message))
 act('consent',()=>api('provider-consent',{enabled:$('consent').checked}));
 act('mkcfg',()=>api('models/template',{}).then(r=>say('Created '+r.path+'. Edit it, then restart SpecFlow.')));
 act('approve',()=>api('fleet/approve',{value:!B.approved}));act('start',()=>api('fleet/start',{}).then(()=>say('Agents started.')));act('pause',()=>api('fleet/pause',{}).then(()=>say('Pausing after current jobs.')));
-act('checkpoint',()=>api('fleet/checkpoint',{}).then(r=>say('Whole-project check: '+r.state)));act('waive',()=>api('fleet/accept',{waive:true}).then(r=>say('Accepted '+r.accepted+' changes WITHOUT passing checks (recorded as a risk waiver).')));
+act('checkpoint',()=>api('fleet/checkpoint',{}).then(r=>say('Whole-project check: '+r.state)));act('waive',()=>{const why=prompt('Accepting means merging KNOWN-FAILING code. Write the reason (it is recorded):');if(!why)return Promise.resolve();return api('fleet/accept',{waive:true,reason:why}).then(r=>say('Accepted '+r.accepted+' changes WITHOUT passing checks (waiver recorded with your reason).'))});
 act('lowmem-go',()=>api('fleet/low-memory',{on:true}).then(()=>say('Running one check at a time despite low memory.')));
 act('revert',()=>api('fleet/revert',{}).then(r=>say('Batch undone ('+r.reverted_files.length+' files).')));act('cont',()=>api('fleet/continue',{}));
 act('accept',()=>api('fleet/accept',{}).then(r=>{const h=Object.entries(r.readable_history||{}).filter(([m,s])=>s!=='saved'&&s!=='off');say('Accepted '+r.accepted+' file changes into your project.'+(h.length?' Readable history: '+h.map(([m,s])=>m+' '+s).join('; '):''));}));act('sync',()=>api('fleet/sync',{}).then(()=>say('Batch synced with your project.')));

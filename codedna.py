@@ -9,6 +9,8 @@ from __future__ import annotations
 from pathlib import Path
 import re
 
+from compat import posix
+
 COMMENT = {".rs": "//", ".js": "//", ".mjs": "//", ".ts": "//", ".tsx": "//", ".jsx": "//", ".go": "//",
            ".c": "//", ".cpp": "//", ".h": "//", ".java": "//", ".kt": "//", ".swift": "//", ".css": None,
            ".py": "#", ".sh": "#", ".rb": "#", ".toml": "#", ".yml": "#", ".yaml": "#", ".sql": "--", ".html": None}
@@ -44,6 +46,65 @@ def exports(path: str, text: str) -> list[str]:
         if name and name not in out:
             out.append(name)
     return out[:40]
+
+
+PREAMBLE = re.compile(r"(?i)^(#!|@echo off|<!doctype|<\?xml|['\"]use (strict|client|server)['\"];?$|---$)")
+COMMENT_OPEN = ("#", "//", "/*", "<!--", "--", "rem ", "::", '"""', "'''", "r\"\"\"")
+
+
+def header_start(lines: list[str]) -> int:
+    """Index of the first line after a required preamble (shebang, `@echo off`, doctype, directives) and blank lines.
+    Shared by detection and reading so they can never disagree (F-04a)."""
+    i = 0
+    while i < len(lines) and (not lines[i].strip() or PREAMBLE.match(lines[i].strip().lstrip("\ufeff"))):
+        i += 1
+    return i
+
+
+def leading_comment(text: str, path: str, max_lines: int = 120) -> str | None:
+    """The project's own opening comment block or module docstring, bounded by ITS closing delimiter, or None."""
+    lines = text.split("\n")
+    i = header_start(lines)
+    if i >= len(lines):
+        return None
+    first = lines[i].strip().lstrip("\ufeff")
+    low = first.lower()
+    if not low.startswith(COMMENT_OPEN):
+        return None
+    for opener, closer in (('"""', '"""'), ("'''", "'''"), ('r"""', '"""'), ("/*", "*/"), ("<!--", "-->")):
+        if first.startswith(opener):
+            rest = first[len(opener):]
+            if closer in rest:
+                return lines[i]
+            for k in range(i + 1, min(len(lines), i + max_lines)):
+                if closer in lines[k]:
+                    return "\n".join(lines[i:k + 1])
+            return None   # unterminated within the window: do not guess
+    tok = next(t for t in ("#", "//", "--", "rem ", "::") if low.startswith(t))
+    k = i
+    while k < len(lines) and k < i + max_lines and lines[k].strip().lower().startswith(tok.strip()):
+        k += 1
+    return "\n".join(lines[i:k])
+
+
+def has_foreign_header(text: str, path: str) -> bool:
+    """True when the file already opens with a header that is not SpecFlow's own CodeDNA block (F-04)."""
+    return strip_header(text, path) == text and leading_comment(text, path) is not None
+
+
+def file_directory_header(path: str, purpose: str = "") -> str:
+    """`File: / Directory: / purpose` header in the file's comment syntax (header_style "file-directory")."""
+    p = Path(path)
+    rows = [f"File: {p.name}", f"Directory: {(p.parent.as_posix() + '/') if p.parent.as_posix() != '.' else './'}"]
+    rows.append(" ".join(purpose.split())[:200] or "Purpose: to be described.")
+    c = comment_for(path)
+    if p.suffix.lower() in (".html", ".md", ".astro", ".svelte", ".vue"):
+        return "<!--\n" + "\n".join(rows) + "\n-->\n"
+    if c == "//" or p.suffix.lower() == ".css":
+        return "/*\n" + "\n".join(rows) + "\n*/\n"
+    if c:
+        return "\n".join(f"{c} {r}" for r in rows) + "\n"
+    raise ValueError(f"No comment syntax known for {path}")
 
 
 def strip_header(text: str, path: str) -> str:
@@ -88,7 +149,10 @@ def make_header(path: str, text: str, purpose: str = "", spec: str = "", uses=()
 
 
 def apply_header(path: str, text: str, **kw) -> str:
-    """Insert or refresh the header, preserving a shebang. Idempotent."""
+    """Insert or refresh SpecFlow's header, preserving a shebang. Idempotent. A file that already carries the
+    project's own header (any recognised comment or docstring style) is returned unchanged: never two headers."""
+    if has_foreign_header(text, path):
+        return text
     body = strip_header(text, path)
     lines = body.split("\n", 1) if body.startswith("#!") else None
     hdr = make_header(path, body, **kw)
@@ -143,7 +207,7 @@ def resolve(path: str, ref: str, files: set[str]) -> str | None:
             for root in {crate_root, str(p.parent)}:
                 cands += [f"{root}/{stem}.rs", f"{root}/{stem}/mod.rs"]
     for c in cands:
-        c = c.lstrip("./") if c.startswith("./") else c
+        c = posix(c)   # Git always reports "/" paths; str(Path) is "\\" on Windows (F-01)
         if c in files and c != path:
             return c
     return None

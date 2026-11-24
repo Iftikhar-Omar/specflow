@@ -1,4 +1,8 @@
-# SpecFlow 0.9 — current state (authoritative)
+# SpecFlow 0.10 — current state (authoritative)
+
+> 0.10 adds the field-test fixes listed in `field-tests/STATUS.md` (project-respecting Git, UTF-8/newline-exact I/O,
+> header and spec preservation, provisioning, headless `agent` mode). Where this file and STATUS.md differ, STATUS.md
+> is newer. Sections below describe 0.9 behaviour that 0.10 keeps.
 
 This file replaces the "current state" claims in older sections of README, SECURITY, ARCHITECTURE and VISION-COVERAGE.
 Labels: **tested** = automated test in this repo · **simulated** = tested with fakes · **unproven** = not yet run for real.

@@ -1,6 +1,6 @@
 # SpecFlow Reference 0.4
 
-> **Current state:** see `docs/CURRENT-STATE.md` (0.9). Version sections below are history.
+> **Current state:** see `docs/CURRENT-STATE.md` (0.10), `field-tests/STATUS.md`, and `docs/AGENT-USE.md` for headless use by coding agents. Version sections below are history.
 
 
 A local cockpit for short AI coding tasks: inbox → planner prompt → exact-source packet → isolated candidate check → review → local acceptance. Git works underneath; readable folders remain available for people who prefer files.

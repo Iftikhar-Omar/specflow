@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 
+import compat
 import providers
 
 TEMPLATE = """# Project state
@@ -103,15 +104,21 @@ def init_project(path):
     elif _run(["git", "status", "--porcelain"], p)[1].strip():
         raise RuntimeError("Project has uncommitted changes; commit or stash them first")
     if not (p / "STATE.md").exists():
-        (p / "STATE.md").write_text(TEMPLATE)
+        compat.write_source(p / "STATE.md", TEMPLATE)
         msgs.append("Created STATE.md")
     gi = p / ".gitignore"
-    txt = gi.read_text() if gi.exists() else ""
+    txt = compat.read_text(gi)
     if ".factory/" not in txt.split():
-        gi.write_text(txt + ("" if not txt or txt.endswith("\n") else "\n") + ".factory/\n")
+        compat.write_source(gi, txt + ("" if not txt or txt.endswith("\n") else "\n") + ".factory/\n")
         msgs.append("Ignored .factory/ local state")
     _run(["git", "add", "STATE.md", ".gitignore"], p)
-    ident = [] if _run(["git", "config", "user.name"], p)[1] else ["-c", "user.name=SpecFlow", "-c", "user.email=specflow@localhost"]
-    rc, o = _run(["git", *ident, "-c", "commit.gpgsign=false", "commit", "-m", "Add SpecFlow project files"], p)
-    msgs.append("Committed setup files" if rc == 0 else "Setup files already committed")
+    if _run(["git", "diff", "--cached", "--quiet"], p)[0] == 0:
+        msgs.append("Setup files already committed")
+        return msgs
+    # The project's hooks and signing apply (F-02). A rejected commit is reported as a failure, never as success (F-17).
+    rc, o = _run(compat.git_argv(p, "commit", "-m", "Add SpecFlow project files"), p)
+    if rc:
+        raise RuntimeError("Could not commit the setup files (a project hook or signing rule refused?). "
+                           "They are staged, not committed. Git said:\n" + o[-2000:])
+    msgs.append("Committed setup files")
     return msgs

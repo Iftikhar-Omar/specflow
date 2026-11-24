@@ -13,6 +13,7 @@ import re
 import shutil
 import sys
 
+import compat
 import protocol
 import architecture as archlib
 from studio import safe_path, safe_prefix
@@ -45,6 +46,10 @@ CHECKS = {
 def checks_for(root) -> dict:
     """Built-in checks plus the founder-approved custom checks of this project."""
     out = dict(CHECKS)
+    py = compat.project_settings(root)["python"] if root is not None else ""
+    if py:   # the project's own interpreter / venv (F-16)
+        out["python-test"] = lambda test: [py, "-B", "-m", "unittest", "discover", "-q",
+                                           "-s", str(Path(test).parent), "-p", Path(test).name]
     for name, c in archlib.load_checks(root).items():
         out[name] = (lambda argv: (lambda test: [str(test) if a == "{test}" else a for a in argv]))(c["argv"])
     return out
@@ -52,6 +57,9 @@ def checks_for(root) -> dict:
 
 def suite_for(root) -> dict:
     out = dict(SUITE)
+    py = compat.project_settings(root)["python"] if root is not None else ""
+    if py:
+        out["python-test"] = [py, "-B", "-m", "unittest", "discover", "-q", "-s", "tests"]
     for name, c in archlib.load_checks(root).items():
         if not c["per_file"]:
             out[name] = list(c["argv"])
@@ -134,8 +142,9 @@ Founder decisions (question id -> chosen option):
 {("Existing plan:" + chr(10) + json.dumps(existing_plan)[:30000]) if existing_plan else ""}"""
 
 
-def spec_path(file_path: str) -> str:
-    return f"Docs/specs/{file_path}.spec.md"
+def spec_path(file_path: str, root=None) -> str:
+    """Where a file's 1:1 spec lives. The folder comes from compat.spec_dir (one source of truth, F-15)."""
+    return f"{compat.spec_dir(root)}/{file_path}.spec.md"
 
 
 def parse_json_reply(text):
@@ -189,6 +198,11 @@ def validate(plan: dict, root: Path) -> dict:
     if not isinstance(plan, dict):
         raise ValueError("Plan must be a JSON object")
     proj = plan.setdefault("project", {})
+    try:
+        proj["spec_dir"], proj["docs_dir"] = compat.spec_dir(root), compat.docs_dir(root)
+    except ValueError as e:
+        errs.append(str(e))
+        proj.setdefault("spec_dir", "Docs/specs"); proj.setdefault("docs_dir", "Docs")
     arch = proj.setdefault("architecture", {"template": archlib.DEFAULT})
     try:
         tpl = archlib.resolve(arch)
@@ -265,7 +279,8 @@ def validate(plan: dict, root: Path) -> dict:
         f.setdefault("depends_on", [])
         f.setdefault("check", "none")
         f.setdefault("existing", False)
-        f["spec"] = f.get("spec") or spec_path(p)
+        f.setdefault("spec_existing", False)
+        f["spec"] = f.get("spec") or spec_path(p, root)
         if f["check"] not in known_checks:
             errs.append(f"{p}: check must be one of {list(known_checks)} (approve custom checks first)")
         if f["check"] != "none":
@@ -311,7 +326,7 @@ def validate(plan: dict, root: Path) -> dict:
 
 def load(root: Path) -> dict | None:
     p = Path(root) / PLAN_FILE
-    return json.loads(p.read_text()) if p.exists() else None
+    return json.loads(compat.read_text(p)) if p.exists() else None
 
 
 SPEC_GUIDE = """SPEC FORMAT (keep these exact '## ' headings, in this order):
@@ -481,13 +496,16 @@ def merge_block(existing: str | None, block: str, keep_ticks=False) -> str:
     return existing.rstrip() + "\n\n" + wrapped
 
 
-def _w(root: Path, rel: str, text: str, overwrite=True):
+def _w(root: Path, rel: str, text: str, overwrite=True) -> str | None:
+    """Write UTF-8 (keeping an existing file's newlines). Returns the repository-relative path ACTUALLY written, in
+    the on-disk casing of existing folders, so the caller stages exactly that path (F-08a); None if skipped."""
+    rel = compat.match_case(root, rel)
     p = safe_path(root, rel)
     if p.exists() and not overwrite:
-        return False
+        return None
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text)
-    return True
+    compat.write_source(p, text)
+    return rel
 
 
 def render_state(plan: dict) -> str:
@@ -500,7 +518,7 @@ def render_state(plan: dict) -> str:
 {plan['project'].get('summary', '')}
 
 ## Reading order for agents
-1. This file. 2. Your task's 1:1 spec in `Docs/specs/`. 3. CodeDNA headers of the files your spec depends on.
+1. This file. 2. Your task's 1:1 spec in `{plan['project'].get('spec_dir', 'Docs/specs')}/`. 3. The headers of the files your spec depends on.
 Do not scan the repository. Do not read files outside your task context.
 
 ## Stack
@@ -516,7 +534,7 @@ Backend: {st['backend']} · Database: {st['database']} (latest stable, pinned) �
 {prods}
 
 ## Memory files
-`specflow.plan.json` (source of truth) · `STEPS.md` (checklist) · `DEVLOG.md` (append-only log) · `Docs/adr/` · `Docs/blueprints/`
+`specflow.plan.json` (source of truth) · `STEPS.md` (checklist) · `DEVLOG.md` (append-only log) · `{plan['project'].get('docs_dir', 'Docs')}/adr/` · `{plan['project'].get('docs_dir', 'Docs')}/blueprints/`
 """
 
 
@@ -539,30 +557,28 @@ def materialize(root: Path, plan: dict, brief: dict | None = None) -> list[str]:
     root = Path(root)
     plan = validate(plan, root)
     out = []
-    _w(root, PLAN_FILE, json.dumps(plan, indent=2) + "\n"); out.append(PLAN_FILE)
+    docs = plan["project"].get("docs_dir") or compat.docs_dir(root)
+    out.append(_w(root, PLAN_FILE, json.dumps(plan, indent=2) + "\n"))
     for name, text, ticks in (("STATE.md", render_state(plan), False), ("STEPS.md", render_steps(plan), True)):
         fp = safe_path(root, name)
-        _w(root, name, merge_block(fp.read_text() if fp.exists() else None, text, keep_ticks=ticks))
-        out.append(name)
-    if _w(root, "DEVLOG.md", "# DEVLOG\n\nAppend-only. Newest last.\n", overwrite=False):
-        out.append("DEVLOG.md")
+        out.append(_w(root, name, merge_block(compat.read_text(fp) if fp.exists() else None, text, keep_ticks=ticks)))
+    out.append(_w(root, "DEVLOG.md", "# DEVLOG\n\nAppend-only. Newest last.\n", overwrite=False))
     if brief:
         slug = re.sub(r"[^a-z0-9]+", "-", brief.get("title", "feature").lower()).strip("-")[:50] or "feature"
-        _w(root, f"Docs/briefs/{slug}.brief.md", "# Brief: " + brief.get("title", "") + "\n\n```json\n" +
-           json.dumps(brief, indent=2) + "\n```\n", overwrite=False)
+        out.append(_w(root, f"{docs}/briefs/{slug}.brief.md", "# Brief: " + brief.get("title", "") + "\n\n```json\n" +
+                      json.dumps(brief, indent=2) + "\n```\n", overwrite=False))   # briefs are staged too (F-08a)
     for a in plan["adrs"]:
-        rel = f"Docs/adr/{a.get('id', '0000')}-{re.sub(r'[^a-z0-9]+', '-', a.get('title', '').lower()).strip('-')[:50]}.md"
-        if _w(root, rel, f"# ADR {a.get('id')}: {a.get('title')}\n\n## Context\n{a.get('context', '')}\n\n## Decision\n"
-              f"{a.get('decision', '')}\n\n## Consequences\n{a.get('consequences', '')}\n", overwrite=False):
-            out.append(rel)
+        rel = f"{docs}/adr/{a.get('id', '0000')}-{re.sub(r'[^a-z0-9]+', '-', a.get('title', '').lower()).strip('-')[:50]}.md"
+        out.append(_w(root, rel, f"# ADR {a.get('id')}: {a.get('title')}\n\n## Context\n{a.get('context', '')}\n\n## Decision\n"
+                      f"{a.get('decision', '')}\n\n## Consequences\n{a.get('consequences', '')}\n", overwrite=False))
     bp = ["# Blueprint", "", "| File | Module | Purpose | Test | Depends on |", "| --- | --- | --- | --- | --- |"]
     bp += [f"| `{f['path']}` | {f['module']} | {f['purpose']} | `{f.get('test') or '-'}` | {', '.join(f['depends_on']) or '-'} |"
            for f in plan["files"]]
-    _w(root, "Docs/blueprints/blueprint.md", "\n".join(bp) + "\n"); out.append("Docs/blueprints/blueprint.md")
+    out.append(_w(root, f"{docs}/blueprints/blueprint.md", "\n".join(bp) + "\n"))
     for f in plan["files"]:
-        if _w(root, f["spec"], spec_skeleton(f, plan), overwrite=False):
-            out.append(f["spec"])
-    return out
+        if not f.get("spec_existing"):
+            out.append(_w(root, f["spec"], spec_skeleton(f, plan), overwrite=False))
+    return [x for x in out if x]
 
 
 def product_files(plan: dict, product_id: str) -> tuple[list[str], list[str]]:

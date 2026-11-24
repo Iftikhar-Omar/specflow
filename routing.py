@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 
+import compat
 import providers
 from providers import Budget, ProviderError
 
@@ -36,6 +37,12 @@ TEMPLATE = {
         "cheap": {"type": "openai", "base_url": "https://YOUR-PROVIDER/v1", "model": "YOUR-CHEAP-MODEL-NAME",
                   "key_env": "YOUR_PROVIDER_API_KEY", "price_in_per_mtok": 0, "price_out_per_mtok": 0, "max_parallel": 20},
         "subscription-cli": {"type": "cli", "preset": "claude", "model": "", "max_parallel": 2, "max_calls": 200},
+        "alibaba-token-plan": {"type": "openai", "base_url": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+                               "model": "qwen3.8-max", "key_env": "ALIBABA_TOKEN_PLAN_API_KEY", "free": True,
+                               "price_in_per_mtok": 0, "price_out_per_mtok": 0,
+                               "max_parallel": 2, "max_calls": 300,
+                               "_note": "Plan quota, not per-token prices: max_calls caps a run. Check the plan's terms "
+                                        "allow automated use before running a batch."},
     },
     "roles": {"plan": "strong", "spec": "strong", "test": "strong", "code": "cheap", "debug": "strong"},
 }
@@ -55,7 +62,7 @@ class CliProvider:
                  max_calls=None, budget=None, tag="cli"):
         if not command:
             raise ProviderError("CLI profile needs a command")
-        self.command = list(command) + ([model_flag, model] if model and model_flag else [])
+        self.command = compat.win_argv(list(command)) + ([model_flag, model] if model and model_flag else [])
         self.model, self.parse, self.timeout, self.max_calls = model or command[0], parse, timeout, max_calls
         self.env_passthrough, self.budget, self.tag, self.calls = tuple(env_passthrough), budget, tag, 0
         self._lock = threading.Lock()
@@ -72,11 +79,11 @@ class CliProvider:
             self.calls += 1
         full = system + "\n\n" + prompt
         scratch = tempfile.mkdtemp(prefix="specflow-cli-")
-        kw = {"start_new_session": True} if os.name != "nt" else {"creationflags": 0x200}
         try:
             try:
-                p = subprocess.Popen(self.command, cwd=scratch, env=self._env(), stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", **kw)
+                p = subprocess.Popen(self.command, cwd=scratch, env=self._env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                                     **compat.popen_kwargs())
             except FileNotFoundError:
                 raise ProviderError(f"Command not found: {self.command[0]}. Install it and log in, then retry.") from None
             end, first = time.time() + self.timeout, True
@@ -87,11 +94,7 @@ class CliProvider:
                 except subprocess.TimeoutExpired:
                     first = False
                     if time.time() > end or (cancel is not None and cancel.is_set()):
-                        try:
-                            import signal
-                            os.killpg(p.pid, signal.SIGKILL) if os.name != "nt" else p.kill()
-                        except Exception:
-                            pass
+                        compat.kill_tree(p)   # the agent and everything it started (F-05)
                         p.communicate()
                         raise ProviderError("Cancelled" if cancel is not None and cancel.is_set()
                                             else f"CLI agent timed out after {self.timeout}s") from None
@@ -202,8 +205,9 @@ def load(root, state_dir, env=os.environ):
                 if not key:
                     problems.append(f"Profile '{name}': environment variable {c.get('key_env') or '(key_env missing)'} is not set")
                     continue
-                pin = _num(c.get("price_in_per_mtok"), f"{name}.price_in_per_mtok", problems)
-                pout = _num(c.get("price_out_per_mtok"), f"{name}.price_out_per_mtok", problems)
+                free = c.get("free") is True   # plan/subscription quota: prices may be omitted; cap with max_calls
+                pin = 0.0 if free and c.get("price_in_per_mtok") is None else _num(c.get("price_in_per_mtok"), f"{name}.price_in_per_mtok", problems)
+                pout = 0.0 if free and c.get("price_out_per_mtok") is None else _num(c.get("price_out_per_mtok"), f"{name}.price_out_per_mtok", problems)
                 if not c.get("free") and pin == 0 and pout == 0:
                     problems.append(f"Profile '{name}': set real prices (or \"free\": true), otherwise the budget cannot protect you")
                     continue
@@ -212,12 +216,14 @@ def load(root, state_dir, env=os.environ):
                     continue
                 if t == "anthropic":
                     prov = providers.AnthropicProvider(key, c["model"], pin, pout, budget, tag=name,
+                                                       trusted=c.get("trusted_host") is True, max_calls=c.get("max_calls"),
                                                        **({"url": c["url"]} if c.get("url") else {}))
                 else:
                     if not c.get("base_url") or "YOUR-" in c["base_url"]:
                         problems.append(f"Profile '{name}': set base_url")
                         continue
-                    prov = providers.OpenAICompatProvider(key, c["model"], pin, pout, budget, c["base_url"], tag=name)
+                    prov = providers.OpenAICompatProvider(key, c["model"], pin, pout, budget, c["base_url"], tag=name,
+                                                          trusted=c.get("trusted_host") is True, max_calls=c.get("max_calls"))
             elif t == "cli":
                 preset = CLI_PRESETS.get(c.get("preset", "custom"))
                 if preset is None:
