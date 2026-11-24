@@ -1,0 +1,63 @@
+# Changelog
+
+## 0.9 — 2026-11-03
+
+Architecture templates, and repairs for every finding in the 0.8 review (`docs/CURRENT-STATE.md` has the exact guarantees).
+- **Architectures**: Rust modular monolith (Turso, loosely coupled MVC) is the default template; static site + CI/CD on GitHub/Cloudflare Pages is built in; any other is brought in with a one-click "Copy architecture prompt" and paste-back. Pasted architectures can propose check commands, which run only after approval (`specflow.checks.json`, not writable by agents).
+- **Review fixes**: safe numbered exports (1); registered, uniquely named job worktrees, Git refusal respected, cleanup coordinated (2); acceptance bound to passing evidence for the exact commit, recorded risk waiver, content-bound approval (3); atomic budget reservations, crash and missing-usage accounting, finite-price validation (4); readable module history fixed and shown, exact module restore (5); test gate rejects broken tests, timeouts and unclear failures (6); strict one-file reply grammar (7); low-memory waiting with explicit override, streamed bounded logs, no silent context truncation (8).
+- Pasting AI answers tolerates chat text around the JSON. 154 tests.
+
+## 0.8 — 2026-11-03
+
+Performance and resource efficiency, in the specs and in the harness.
+- **Spec format v3** (v2 and older specs still accepted): project performance budget copied into every spec; each public function states time/memory complexity with a largest input, and whether it is a hot path; database functions state queries per call, indexes and N+1 avoidance; each file states its concurrency plan (or why it stays single-threaded), memory bound and numbered measurable limits (P1, P2…); web files state payload and browser/server split. All checked mechanically; vague words alone fail.
+- **Tests**: hot-path functions get scaling tests (work counted, never wall-clock).
+- **Efficiency scanner** (`perfscan.py`): zero-token warnings on integrated code (database/network calls in loops, sequential awaits, whole-file reads, unbounded queues, blocking sleeps, SELECT *). Shown in the cockpit; never blocks.
+- **Resource gate** (`resources.py`): check workers = min(cores, free memory ÷ per-check memory), re-evaluated continuously; Cargo gets all cores for one build at a time. Cockpit shows slots, cores, free memory.
+- 131 tests.
+
+## 0.7 — 2026-11-03
+
+Model routing and stricter specs.
+- **Per-role models** (`routing.py`, `specflow.models.json`): choose the model for plan / spec / test / code / debug. Profile types: Anthropic-style API, any OpenAI-compatible API (e.g. DeepSeek), or a logged-in CLI agent (`claude -p` preset). No keys in the file; prices and model names are yours. `code` escalates to `debug` after N failed attempts (default 3), and the stronger model sees the failed code and log.
+- **CLI agents run in an empty scratch folder** with a minimal environment and a per-profile parallel cap and call cap, so they cannot read the project or other API keys.
+- **Spec format v2**: requirements with IDs, data shapes, per-function blocks (signature, inputs, returns, errors, side effects, covers, 3+ example rows), module links, dependencies, acceptance examples. Mechanically checked before a spec can be integrated; downstream agents receive a digest (signatures, returns, errors) instead of whole specs. Older 8-section specs are still accepted.
+- Failed attempts now show the model its own last code. Agents will not start until consent is ticked. Cockpit: Models panel, consent box, template button. CLI: `specflow.py models`. 121 tests.
+
+## 0.6 — 2026-11-03
+
+The three founder workflows and the cockpit. See `docs/VISION-COVERAGE.md` for what maps to each pain point and what is still open.
+- **Cockpit** (`/cockpit`, opened by `specflow.py start`): live board (modules × phases, agents → files, waits, spend), Workflow 1/2/3 tabs, inbox with "Send to Workflow 1", per-module versions with restore, sister-product export, grouped junk cleanup.
+- **Workflow 1** (`plan.py`): idea → brief with 5–7 decision questions → validated plan (`specflow.plan.json`) → STATE/STEPS/DEVLOG (generated blocks between markers; your text kept), ADRs, blueprint, 1:1 spec skeletons. Works automatically or by copy/paste.
+- **Workflow 2** (`fleet.py`): up to 30 parallel bounded agents; specs → tests (must fail first) → approval → code (must pass); dependency-aware; 5-attempt circuit breaker; batch branch + whole-project check + one-click undo; accept batch; per-module versions and restore; secret scan before every send.
+- **Workflow 3** (`adopt.py`): alignment score, cost estimate, mechanical CodeDNA headers (0 tokens), specs from code, characterization tests, junk preview/clean by token.
+- **CodeDNA/CodeGraph** (`codedna.py`): headers and import graph for Python, Rust, JS/TS.
+- CLI: `scan`, `package --product`. 106 tests.
+
+## 0.5 — 2026-11-03
+
+Features (offline-tested on Linux; live provider calls untested against the real API):
+- **Easy start:** `specflow.py init | doctor | start` — plain-language preflight (Python, Git, repo state, disk, port, Rust, provider) with a fix for each problem.
+- **Automatic mode (optional):** `providers.py` + `autopilot.py` send the task packet to your model provider, repair one malformed reply, retry failed checks (max 3), and stop at REVIEW. It never accepts. Needs explicit consent, a hard spending cap, and user-supplied model name and prices; blocks sending if secrets are detected in the packet; unreadable usage ledger refuses to spend.
+- **Risk tiers:** build/CI/script/migration/auth/payment paths are HIGH; accepting them requires a review acknowledgement.
+- **Line endings:** replies are converted to each file's existing style (CRLF/LF).
+- **Guided recovery:** BLOCKED tasks get a plain explanation and one server-verified action (mark accepted if already merged, or re-queue).
+- 91 tests (23 new), including an end-to-end run against a local fake provider API.
+
+## 0.4 — 2026-11-02
+
+Hardening release; no workflow or API changes. Path validation now rejects Windows aliases (trailing dots such as `.git.`, reserved device names like `con`/`nul`/`com1`) and `.gitmodules`/`.gitattributes`, which a model reply could otherwise use to alter repository behavior or, on Windows, reach `.git`. Adds a regression test (68 total) and `File:`/`Directory:` headers on source files. Still Linux/Python-only evidence.
+
+## 0.3 — 2026-11-02
+
+Keeps the v0.2 planner bridge, Cargo configuration support, clean accepted-candidate lifecycle, and module history. Adds complete-response parsing, fenced task import, exact committed source exports, distinct latest pointers, registered cleanup ownership, expiring reviewed plans, source preservation before manual candidate removal, Git refusal handling, truthful storage results, nonempty test-suite enforcement, and staged-tree verification.
+
+Cleanup API callers must use the new preview/confirmation protocol. Retained legacy task state is adopted additively. Interrupted work is preserved for inspection. The release contains 67 regression/integration tests; see TEST-REPORT.md for actual platform and toolchain limits.
+
+## 0.2
+
+Input release added candidate maintenance, toolchain environment preservation, response wrappers, module scope, planner prompts, and grouped cleanup. The supplied 41-test baseline passed in this review; new adverse cases identified gaps repaired above.
+
+## 0.1
+
+Initial clipboard workflow with a local dashboard, persistent tasks, isolated candidates, review/local acceptance, and optional readable source history.

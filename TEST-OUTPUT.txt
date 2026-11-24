@@ -1,0 +1,8 @@
+..................................................................................../home/claude/specflow-reference/studio.py:738: ResourceWarning: unclosed database in <sqlite3.Connection object at 0x7fba8e902b60>
+  "inbox": [dict(r) for r in c.execute("SELECT * FROM inbox ORDER BY created DESC")],
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+......................................................................
+----------------------------------------------------------------------
+Ran 154 tests in 64.193s
+
+OK
