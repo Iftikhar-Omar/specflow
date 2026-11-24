@@ -15,6 +15,9 @@ import re
 
 CHECKS_FILE = "specflow.checks.json"
 SLUG = re.compile(r"[a-z][a-z0-9-]{1,40}")
+# {test}: the test file's repository path. {test_name}: its file name only (for runners such as vitest whose
+# filter matches paths relative to the app, not the repository).
+PLACEHOLDERS = ("{test}", "{test_name}")
 BUILTIN_CHECKS = ("python-test", "cargo-test", "cargo-check", "node-test", "none")
 RUNS_ON = ("server", "browser", "build", "ci", "edge", "cli", "worker", "database")
 
@@ -108,8 +111,16 @@ def _check_entry(c, errs):
     bad = [a for a in argv if re.search(r"[|;&`$<>]|\$\(", a)]
     if bad:
         errs.append(f"check {c['name']}: shell features are not allowed ({bad[0]!r})"); return None
-    return {"name": c["name"], "argv": argv, "per_file": bool(c.get("per_file")) or "{test}" in argv,
-            "why": str(c.get("why", ""))[:200]}
+    suite = c.get("suite_argv")
+    if suite is not None:   # the whole-project form of a per-file check, run at checkpoints
+        if (not isinstance(suite, list) or not suite or not all(isinstance(a, str) and a for a in suite)
+                or any(re.search(r"[|;&`$<>]|\$\(", a) or a in PLACEHOLDERS for a in suite)):
+            errs.append(f"check {c['name']}: suite_argv must be a list of plain words"); return None
+    out = {"name": c["name"], "argv": argv, "per_file": bool(c.get("per_file")) or any(a in PLACEHOLDERS for a in argv),
+           "why": str(c.get("why", ""))[:200]}
+    if suite:
+        out["suite_argv"] = suite
+    return out
 
 
 def validate_brief(brief) -> dict:

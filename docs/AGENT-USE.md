@@ -34,8 +34,11 @@ project's local branch, so the lead agent still commits, pushes and opens pull r
 commands use no shell. For example, an npm monorepo app:
 
 ```json
-{"checks": [{"name": "web-test", "argv": ["npm", "--prefix", "apps/web", "test"], "per_file": false}]}
+{"checks": [{"name": "web-test", "argv": ["npm", "--prefix", "apps/web", "test", "--", "{test_name}"],
+             "suite_argv": ["npm", "--prefix", "apps/web", "test"]}]}
 ```
+Prefer per-file checks (`{test}` = repository path, `{test_name}` = file name) with a `suite_argv`. A whole-suite check
+fails every code job while other new tests are still waiting for their code.
 
 **`specflow.models.json`**: which model does what. It holds no keys; `key_env` names an environment variable.
 
