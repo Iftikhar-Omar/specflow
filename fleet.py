@@ -364,7 +364,12 @@ class Fleet:
 
     def approved(self) -> bool:
         a = self.meta("approved")
-        return isinstance(a, str) and a == self._approval_digest()
+        if not isinstance(a, str):
+            return False
+        try:
+            return a == self._approval_digest()
+        except ValueError:   # no plan yet: nothing can be approved
+            return False
 
     def approve(self, value: bool = True):
         """Approval covers the exact current specs and tests; any later change to them needs a new approval."""

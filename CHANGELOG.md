@@ -26,7 +26,7 @@ pays.bd monorepo. Every finding's status is listed in `field-tests/STATUS.md`.
   - A Token Plan template profile is included.
 - **Waivers** need a written reason. **Adopt** stages exactly what it wrote and no longer runs header jobs unasked.
 - **F-39 (new):** the whole-project check no longer fails between the tests and code phases.
-- 179 tests (154 + 25 new in `tests/test_v010_findings.py`).
+- 180 tests (154 + 26 new in `tests/test_v010_findings.py`).
 
 ## 0.9 — 2026-11-03
 

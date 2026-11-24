@@ -22,7 +22,7 @@
   "docs/ROADMAP.md": "91f68e6ec07e07f7098869a475211ff417f262c1e3d2ae1ed809284248c14fc9",
   "docs/VISION-COVERAGE.md": "b1dd3a76844bff7bbbeeee42a3601d1e57c96f3fbcaba75b3fe58a36f617ad76",
   "doctor.py": "431de6e04301110d27cb51e3971f0b3e03ae15833f6265c435efa8bfadd319cb",
-  "fleet.py": "7e6c693eaf0355f64623969fd46ae480831be811078d9ff8dad32c3e91c0654d",
+  "fleet.py": "15ae99eb60aa8d274d395cc7523c12ff70c0da5243750b29b7a105dc33ae0d85",
   "launch_demo.py": "be2193bfe553ab375e51b4a24a3c69ebbaf8fa3a93585bcbbf41886370f78478",
   "perfscan.py": "43b6fd3769dbdef8c2d55f0a3954275da4ddee534b789b6ad6c58355080372ec",
   "plan.py": "c45eb5cbc07637730195d9c9369c2b81db4482a35fb87626cde32c2c7ecd3a0a",
@@ -42,6 +42,6 @@
   "tests/test_review_fixes.py": "910f673e4de750e3af7d73ccdfdc9e18700a179b1f75fc4919f8446b59f5a018",
   "tests/test_routing.py": "9d4eaad97a66ab83c05c230818533642bcfe68e7d5586078b1368840dcb2a8e1",
   "tests/test_studio.py": "785601159811352fffb7cfa678799e53c18b10b332fedcd8513fcdd594d15b70",
-  "tests/test_v010_findings.py": "3a046417dc9accf97bdb4d532960fbf0e6b8d16f280e2e1b644e14ca217d4428",
+  "tests/test_v010_findings.py": "8270b0448c3e37cfe547fb711c0e5f2318650c58590dbfec8d92a52563638ddd",
   "tests/test_workflows.py": "299646e1e0fb58cb2ee4b027035ef84a6dfd005a28921097842908a4d0212340"
 }

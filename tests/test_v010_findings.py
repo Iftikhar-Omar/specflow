@@ -325,3 +325,13 @@ class FreePlanProfiles(unittest.TestCase):
             Path(t, routing.CONFIG_FILE).write_text(json.dumps(cfg))
             r, problems = routing.load(t, t, env={"K": "dummy"})
             self.assertEqual(problems, []); self.assertEqual(r.profiles["ds"].provider.max_calls, 3)
+
+
+class StatusWithoutPlan(Base):
+    def test_agent_status_works_before_any_plan(self):
+        f = fleet.Fleet(self.root)
+        try:
+            self.assertFalse(f.approved())
+            self.assertIn("jobs", f.snapshot())
+        finally:
+            f.close()
