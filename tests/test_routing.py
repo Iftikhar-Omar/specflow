@@ -178,7 +178,7 @@ class RouterTests(unittest.TestCase):
         c = {"budget_usd": 5, "escalate_after": 3,
              "profiles": {"strong": {"type": "anthropic", "model": "m-strong", "key_env": "K_STRONG",
                                      "price_in_per_mtok": 3, "price_out_per_mtok": 15},
-                          "cheap": {"type": "openai", "base_url": "https://api.example.com/v1", "model": "m-cheap",
+                          "cheap": {"type": "openai", "base_url": "https://api.example.com/v1", "model": "m-cheap", "trusted_host": True,
                                     "key_env": "K_CHEAP", "price_in_per_mtok": 0.3, "price_out_per_mtok": 1}},
              "roles": {"spec": "strong", "test": "strong", "code": "cheap", "debug": "strong"}}
         c.update(over); (Path(self.tmp.name) / routing.CONFIG_FILE).write_text(json.dumps(c))

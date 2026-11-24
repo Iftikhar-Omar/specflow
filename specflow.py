@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # File: specflow.py
 # Directory: specflow-reference/
-"""Friendly entry point:  init | doctor | start | scan | package  (see README).
+"""Friendly entry point:  init | doctor | start | scan | package | models | agent  (see README).
 
 start opens the cockpit (three workflows, live board, inbox, versions, storage)."""
 import argparse
@@ -12,6 +12,10 @@ import doctor
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["agent"]:   # headless commands for coding agents: see agentcli.py
+        import agentcli
+        return agentcli.main(argv[1:])
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("doctor", "init", "start", "scan", "package", "models"):

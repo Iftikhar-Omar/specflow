@@ -123,7 +123,9 @@ class F3Acceptance(unittest.TestCase):
         f.continue_anyway()                                          # clearing the state is not a pass
         with self.assertRaises(ValueError):
             f.accept_batch()
-        r = f.accept_batch(waive=True)
+        with self.assertRaises(ValueError):                         # F-07: a bare flag is not a waiver
+            f.accept_batch(waive=True)
+        r = f.accept_batch(waive=True, reason="Founder accepts: demo branch, failure is a known flaky fixture.")
         self.assertFalse(r["verified"])
         self.assertTrue(all(v["verified"] == 0 for v in f.versions()))
 

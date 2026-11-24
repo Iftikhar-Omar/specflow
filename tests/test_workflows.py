@@ -318,12 +318,15 @@ class AdoptTests(unittest.TestCase):
             out = c.adopt_apply()
             self.assertEqual(out["files"], 4)
             st = {j["id"]: j["status"] for j in c.fleet.snapshot()["jobs"]}
+            self.assertEqual(st["header:core/util.py"], "QUEUED")   # F-11: header jobs wait for an explicit run
+            c.fleet.run_header_jobs()
+            st = {j["id"]: j["status"] for j in c.fleet.snapshot()["jobs"]}
             self.assertEqual(st["header:core/util.py"], "INTEGRATED")
-            self.assertEqual(st["describe:app/service.py"], "QUEUED")
+            self.assertNotIn("describe:app/service.py", st)   # F-20: the project's own spec is kept as written
+            self.assertEqual((c.fleet.integ / "Docs/specs/service.spec.md").read_text(), "# Service spec\nTotals a list.\n")
             self.assertIn("# CodeDNA:", (c.fleet.integ / "core/util.py").read_text())
-            self.assertIn("Totals a list.", (c.fleet.integ / "Docs/specs/service.spec.md").read_text())
-            prompt = c.fleet.manual_prompt("describe:app/service.py")
-            self.assertIn("EXISTING SPEC", prompt); self.assertIn("CURRENT SOURCE", prompt)
+            prompt = c.fleet.manual_prompt("describe:app/loop.py")
+            self.assertIn("CURRENT SOURCE", prompt)
             with self.assertRaises(ValueError):
                 c.adopt_apply()
         finally:

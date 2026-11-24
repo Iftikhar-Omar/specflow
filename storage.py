@@ -6,6 +6,7 @@ The coordinator excludes its own jobs. The user must also stop external writers;
 this local tool cannot lock arbitrary editors or Cargo processes.
 """
 from __future__ import annotations
+import compat
 import hashlib
 import json
 import os
@@ -84,6 +85,7 @@ class Storage:
         if row["state"] != "ACCEPTED":
             raise ValueError("Only accepted worktrees can be removed automatically")
         self.d.git("merge-base", "--is-ancestor", self.d.git("rev-parse", "HEAD", cwd=path).strip(), "HEAD")
+        compat.unprovision(self.d.root, path)   # links to the project's tooling go first, never their targets
         if self.d.git("status", "--porcelain", "--untracked-files=all", cwd=path).strip() or self.d.git("ls-files", "--others", cwd=path).strip():
             raise ValueError("Candidate contains extra or modified files; review cleanup instead")
         self.d.git("worktree", "remove", str(path))  # Git refusal is final. No raw-delete fallback.

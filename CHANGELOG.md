@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.10 — 2026-11-24
+
+Upgrade from the LifeOS field test (`field-tests/2026-11-lifeos-windows/FINDINGS.md`) and a second field test on the
+pays.bd monorepo. Every finding's status is listed in `field-tests/STATUS.md`.
+- **Respects the project:**
+  - The project's Git hooks, signing and identity apply (no bypass), and a rejecting hook is reported.
+  - Commits get time for slow hooks, and process trees are killed on timeout.
+  - Pinned Cargo settings win over SpecFlow's defaults.
+  - Existing headers, existing specs, vendored files, migrations and `-text` files are never rewritten.
+  - Protected folders are never offered as junk.
+- **Correct on every platform:**
+  - UTF-8 bytes with each file's own newlines.
+  - Git-style `/` paths before any comparison with Git output.
+  - Existing `docs/` casing is reused, and the path written is the path staged.
+- **New `compat.py` and `specflow.project.json`:**
+  - spec folder, docs folder and header style (`codedna` / `file-directory` / `none`);
+  - provisioning of gitignored tooling (e.g. `node_modules`) into worktrees;
+  - protected and immutable globs, and the Python interpreter.
+- **Headless agent mode (`specflow.py agent …`):** plan-apply, enqueue, prompt/reply, run, approve, checkpoint, accept, status, continue. See `docs/AGENT-USE.md`.
+- **Checks:** founder-approved whole-project checks (e.g. `npm --prefix apps/x test`) also work for single Desk tasks. Logs are plain (`NO_COLOR`).
+- **Models:**
+  - API keys go only to known model hosts, Alibaba Model Studio (Qwen Token Plan) included, unless a profile is marked trusted.
+  - `max_calls` and `free: true` profiles support plan quotas.
+  - A Token Plan template profile is included.
+- **Waivers** need a written reason. **Adopt** stages exactly what it wrote and no longer runs header jobs unasked.
+- **F-39 (new):** the whole-project check no longer fails between the tests and code phases.
+- 179 tests (154 + 25 new in `tests/test_v010_findings.py`).
+
 ## 0.9 — 2026-11-03
 
 Architecture templates, and repairs for every finding in the 0.8 review (`docs/CURRENT-STATE.md` has the exact guarantees).

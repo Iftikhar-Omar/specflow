@@ -1,6 +1,7 @@
 # File: test_studio.py
 # Directory: specflow-reference/tests/
 import concurrent.futures
+import contextlib
 import importlib.util
 import json
 import os
@@ -525,7 +526,7 @@ class DeskTests(unittest.TestCase):
     def test_additive_upgrade_preserves_legacy_task_and_registers_candidate(self):
         tid,t=self.failed_candidate();candidate=t['candidate'];self.d.close()
         import sqlite3
-        with sqlite3.connect(self.root/'.factory/factory.db') as c:c.execute('DROP TABLE candidates')
+        with contextlib.closing(sqlite3.connect(self.root/'.factory/factory.db')) as c:c.execute('DROP TABLE candidates')  # F-09: `with conn` does not close it
         self.d=studio.Desk(self.root,reserve_bytes=0)
         self.assertEqual(self.get(tid)['status'],'FAILED')
         plan=self.d.storage.preview(['candidates'])

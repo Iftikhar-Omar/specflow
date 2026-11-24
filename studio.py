@@ -28,14 +28,16 @@ import threading
 import time
 from urllib.parse import urlsplit
 import uuid
+import architecture
 import autopilot
+import compat
 import protocol
 import providers
 import recovery
 import risk
 from storage import Storage
 
-VERSION = "0.9"
+VERSION = "0.10"
 MAX_BODY = 700_000
 MAX_FILE = 100_000
 MAX_LOG = 2_000_000
@@ -66,7 +68,7 @@ def digest(data: bytes) -> str:
 
 
 _WIN_RESERVED = re.compile(r"(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?")
-_GIT_CONFIG_FILES = (".gitmodules", ".gitattributes", "specflow.checks.json", "specflow.models.json")
+_GIT_CONFIG_FILES = (".gitmodules", ".gitattributes", "specflow.checks.json", "specflow.models.json", "specflow.project.json")
 
 
 def _bad_part(part: str) -> bool:
@@ -114,14 +116,22 @@ def safe_prefix(name: str) -> str:
     return norm + "/"
 
 
-def build_check_env(state_dir: Path) -> dict[str, str]:
+def build_check_env(state_dir: Path, root: Path | None = None) -> dict[str, str]:
+    """Minimal environment for checks. A target-dir the project pinned in .cargo/config.toml always wins (F-06)."""
     env = {k: v for k, v in os.environ.items() if k in ALLOWED_CHECK_ENV_KEYS}
-    env.update(
-        PYTHONDONTWRITEBYTECODE="1",
-        GIT_TERMINAL_PROMPT="0",
-        CARGO_TARGET_DIR=str(state_dir / "build-cache"),
-    )
+    env.update(PYTHONDONTWRITEBYTECODE="1", GIT_TERMINAL_PROMPT="0", NO_COLOR="1", FORCE_COLOR="0")   # plain logs for agents
+    if "target-dir" not in compat.cargo_settings(root or Path(state_dir).parent):
+        env["CARGO_TARGET_DIR"] = str(state_dir / "build-cache")
     return env
+
+
+def desk_checks(root: Path) -> dict[str, list[str]]:
+    """Registered checks plus founder-approved whole-project custom checks (e.g. `npm --prefix apps/x test`)."""
+    out = dict(CHECKS)
+    for name, c in architecture.load_checks(root).items():
+        if not c["per_file"]:
+            out[name] = list(c["argv"])
+    return out
 
 
 def parse_reply_payload(raw_or_dict):
@@ -180,7 +190,6 @@ class Desk:
         if self.state.is_symlink() or self.git("ls-files", "--", ".factory").strip():
             raise ValueError(".factory must be untracked local state, not a symlink")
         self.state.mkdir(exist_ok=True)
-        (self.state / "empty-hooks").mkdir(exist_ok=True)
         self.guard = sqlite3.connect(self.state / "instance-lock.db", timeout=0,
                                     isolation_level=None, check_same_thread=False)
         try:
@@ -245,9 +254,9 @@ class Desk:
             c.close()
 
     def git(self, *args, cwd=None):
-        hooks_dir = (self.root / ".factory" / "empty-hooks") if hasattr(self, "state") else (Path(__file__).parent / "empty-hooks")
-        return run(["git", "-c", "core.hooksPath=" + str(hooks_dir),
-                    "-c", "commit.gpgsign=false", *args], cwd or self.root, timeout=60)
+        """The project's hooks, signing and identity apply (F-02); a failing hook is reported, never bypassed."""
+        return compat.git(self.root, *args, cwd=cwd or self.root,
+                          timeout=None if args and args[0] in ("commit", "merge") else 60)
 
     def head(self):
         return self.git("rev-parse", "HEAD").strip()
@@ -291,7 +300,7 @@ class Desk:
         scope = safe_prefix(spec.get("module_scope", ""))
         if scope and any(not p.startswith(scope) for p in spec["write"]):
             raise ValueError("Module scope must cover every write path; choose whole-project history for cross-module work")
-        if not spec["write"] or spec.get("check") not in CHECKS:
+        if not spec["write"] or spec.get("check") not in desk_checks(self.root):
             raise ValueError("Declare write paths and a registered check")
         for name in spec["read"] + spec["write"]:
             safe_path(self.root, name)
@@ -403,6 +412,7 @@ class Desk:
                 t = self.task(c, tid)
             work = Path(t["candidate"])
             self.git("worktree", "add", "--detach", str(work), t["base"])
+            compat.provision(self.root, work)
             for ch in changes:
                 fp = safe_path(work, ch["path"])
                 existing = fp.read_bytes() if fp.exists() else None
@@ -418,11 +428,11 @@ class Desk:
             spec = json.loads(t["spec"])
             if spec["check"] == "python-tests" and not list((work / "tests").glob("test*.py")):
                 raise ValueError("No Python test files found")
-            env = build_check_env(self.state)
+            env = build_check_env(self.state, self.root)
             cache = self.state / "build-cache"
             if cache.is_symlink():
                 raise ValueError("Build cache is a symlink")
-            output = run(CHECKS[spec["check"]], work, timeout=180, cancel=self.cancel, env=env)
+            output = run(compat.win_argv(desk_checks(self.root)[spec["check"]]), work, timeout=600, cancel=self.cancel, env=env)
             if self.git("write-tree", cwd=work).strip() != before:
                 raise Conflict("Check changed the staged candidate; verification rejected")
             if self.git("diff", "--name-only", cwd=work).strip():
@@ -432,8 +442,7 @@ class Desk:
             changed = set(self.git("diff", "--cached", "--name-only", "--no-renames", cwd=work).splitlines())
             if changed != set(names):
                 raise Conflict("Candidate contains unchanged or undeclared output paths")
-            self.git("-c", "user.name=SpecFlow Reference", "-c", "user.email=local@invalid",
-                     "commit", "-m", f"Candidate {tid}", cwd=work)
+            self.git("commit", "-m", f"Candidate {tid}", cwd=work)
             commit = self.git("rev-parse", "HEAD", cwd=work).strip()
             with self.lock, self.db() as c:
                 t = self.task(c, tid)
