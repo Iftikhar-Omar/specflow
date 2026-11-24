@@ -335,3 +335,18 @@ class StatusWithoutPlan(Base):
             self.assertIn("jobs", f.snapshot())
         finally:
             f.close()
+
+
+class PerFileCustomChecks(Base):
+    """pays.bd needs per-file vitest runs: a whole-app suite would fail every file while other new tests must fail."""
+    def test_test_name_placeholder_and_suite_form(self):
+        import architecture
+        architecture.approve_checks(self.root, [{"name": "web-file", "argv": ["npm", "--prefix", "apps/web", "test", "--", "{test_name}"],
+                                                 "suite_argv": ["npm", "--prefix", "apps/web", "test"]}])
+        c = architecture.load_checks(self.root)["web-file"]
+        self.assertTrue(c["per_file"])
+        argv = planlib.checks_for(self.root)["web-file"]("apps/web/tests/money-format.test.ts")
+        self.assertEqual(argv[-1], "money-format.test.ts")
+        self.assertEqual(planlib.suite_for(self.root)["web-file"], ["npm", "--prefix", "apps/web", "test"])
+        with self.assertRaises(ValueError):
+            architecture.approve_checks(self.root, [{"name": "bad-one", "argv": ["x", "{test}"], "suite_argv": ["y", "{test}"]}])

@@ -51,7 +51,8 @@ def checks_for(root) -> dict:
         out["python-test"] = lambda test: [py, "-B", "-m", "unittest", "discover", "-q",
                                            "-s", str(Path(test).parent), "-p", Path(test).name]
     for name, c in archlib.load_checks(root).items():
-        out[name] = (lambda argv: (lambda test: [str(test) if a == "{test}" else a for a in argv]))(c["argv"])
+        out[name] = (lambda argv: (lambda test: [str(test) if a == "{test}" else Path(str(test)).name if a == "{test_name}"
+                                                 else a for a in argv]))(c["argv"])
     return out
 
 
@@ -63,6 +64,8 @@ def suite_for(root) -> dict:
     for name, c in archlib.load_checks(root).items():
         if not c["per_file"]:
             out[name] = list(c["argv"])
+        elif c.get("suite_argv"):   # per-file checks run only their own test; checkpoints run the whole suite
+            out[name] = list(c["suite_argv"])
     return out
 
 

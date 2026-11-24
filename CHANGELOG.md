@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.1 — 2026-11-24
+
+- Custom checks: `{test_name}` placeholder (the test file's name, for runners such as vitest that filter relative to
+  the app) and optional `suite_argv` (the whole-project form a per-file check uses at checkpoints). Without per-file
+  checks, a multi-file plan's code jobs fail on the other files' new tests, which are meant to fail. 181 tests.
+
 ## 0.10 — 2026-11-24
 
 Upgrade from the LifeOS field test (`field-tests/2026-11-lifeos-windows/FINDINGS.md`) and a second field test on the
