@@ -57,6 +57,12 @@ fails every code job while other new tests are still waiting for their code.
 - A `cli` profile runs an agent such as `claude -p` in an empty scratch folder. Point it at another provider with
   `env`, for example `{"ANTHROPIC_BASE_URL": "...", "ANTHROPIC_AUTH_TOKEN": "dummy", "ANTHROPIC_MODEL": "..."}`. A CLI
   adds start-up time and a large built-in prompt to every job, so prefer an API profile for single-file jobs.
+- `agent spec PATH FILE` accepts a spec you wrote (same checker as a model's spec) and marks that spec job done.
+- `lessons/` (project folder): scoped lessons, one markdown file each. Header: `applies: kind=test,code; lang=rust;
+  paths=crates/**` and optional `reject:` lines (`- regex => message`). Only matching lessons reach a job; a reply that
+  matches a reject pattern is refused before it runs. `agent lessons JOB` shows what a job would receive.
+- `arbiter_after` in `specflow.project.json` (for example 2): after that many failed code attempts a model decides
+  whether the test, the code or the spec is wrong, and corrects a wrong test by itself (logged in `DEVLOG.md`).
 - `free: true` is for plan or subscription quota: no prices are needed, and `max_calls` caps a run.
 - Keys go only to known model hosts unless a profile says `"trusted_host": true`.
 - In a cloud session whose network proxy injects the credential, set the key variable to any dummy value; the proxy replaces it.

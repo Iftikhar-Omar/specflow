@@ -9,6 +9,8 @@
     python specflow.py agent --repo PATH reply JOB_ID FILE|-       # check + integrate a reply (manual seam)
     python specflow.py agent --repo PATH run [--consent]           # dispatch queued jobs to the configured models
     python specflow.py agent --repo PATH approve | checkpoint | headers | continue | sync   # sync: main moved, rebase the batch
+    python specflow.py agent --repo PATH lessons JOB_ID            # which scoped lessons this job's prompt receives
+    python specflow.py agent --repo PATH spec FILE_PATH SPEC.md    # a spec you wrote: checked, committed, spec job done
     python specflow.py agent --repo PATH accept [--waive-reason TEXT]
 
 Every command prints one JSON object. Nothing is pushed or deployed; `accept` only fast-forwards the local branch."""
@@ -53,6 +55,8 @@ def main(argv=None) -> int:
     for n in ("status", "approve", "checkpoint", "headers", "continue", "sync"):
         sub.add_parser(n)
     sub.add_parser("plan-apply").add_argument("file", type=Path)
+    sub.add_parser("lessons").add_argument("job")
+    r = sub.add_parser("spec"); r.add_argument("path"); r.add_argument("file")
     sub.add_parser("enqueue").add_argument("phase", choices=("specs", "tests", "code", "adopt"))
     sub.add_parser("prompt").add_argument("job")
     r = sub.add_parser("reply"); r.add_argument("job"); r.add_argument("file")
@@ -102,6 +106,12 @@ def main(argv=None) -> int:
                 if c.fleet.thread.is_alive():
                     c.fleet.pause(); c.fleet.thread.join(timeout=600)
                 out = _status(c)
+        elif a.cmd == "spec":   # a spec written by the lead: checked, committed, spec job done
+            text = sys.stdin.read() if a.file == "-" else compat.read_text(a.file)
+            out = c.fleet.accept_lead_spec(a.path, text)
+        elif a.cmd == "lessons":   # which lessons would this job receive?
+            names, text = c.fleet.lessons_for(a.job)
+            out = {"job": a.job, "lessons": names, "characters": len(text)}
         elif a.cmd == "sync":   # main moved during the batch (for example the lead committed a setting): rebase, then re-check
             out = c.fleet.sync()
         elif a.cmd == "approve":

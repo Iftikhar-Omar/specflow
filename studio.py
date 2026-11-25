@@ -37,7 +37,7 @@ import recovery
 import risk
 from storage import Storage
 
-VERSION = "0.11.0"
+VERSION = "0.12.0"
 MAX_BODY = 700_000
 MAX_FILE = 100_000
 MAX_LOG = 2_000_000

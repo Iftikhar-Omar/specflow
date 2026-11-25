@@ -30,6 +30,8 @@ import codedna
 import compat
 import plan as planlib
 import perfscan
+import arbiter
+import lessons
 import resources
 import risk
 import routing
@@ -530,6 +532,9 @@ class Fleet:
             raise ContextTooLarge(f"This job's required context is {len(required):,} characters; the limit is {limit:,}. "
                                   "Nothing was sent. Split this file or its upstream files into smaller files in the plan, "
                                   "or raise \"max_context_chars\" on the profile if the model's window allows it.")
+        lz_block = lessons.render(lessons.select(self._lessons(), kind, out))
+        if lz_block:
+            parts.append(lz_block)
         if kind in ("code", "chartest") and read(out):
             parts.append(f"CURRENT CONTENT OF {out}:\n" + read(out)[:30_000])
         if j["log"] and j["attempts"]:
@@ -617,13 +622,116 @@ class Fleet:
             ok, log = self._finish(j, out_rel, r["text"])
             if ok:
                 return
+            after = self._arbiter_after()
+            if j["kind"] == "code" and after and j["attempts"] in (after, after + 2):
+                act, log = self._arbitrate(jid, out_rel, log)
+                if act == "stop":
+                    return
+                if act == "fixed":
+                    j = self.job(jid)   # the test was corrected: fresh attempts against it
+                    continue
             j["log"] = log
         self._fail(jid, log)
+
+    # ---------- lessons and the arbiter ----------
+    def _lessons(self):
+        try:
+            return lessons.load(self.root, compat.project_settings(self.root)["lessons_dir"])
+        except (ValueError, OSError):
+            return []
+
+    def accept_lead_spec(self, path, text):
+        """A spec written by the lead (a person or the lead agent) instead of a model: checked with the same checker,
+        committed, and the file's spec job marked done so its tests and code can start."""
+        f = next((x for x in self.plan()["files"] if x["path"] == path and not x["existing"]), None)
+        if f is None:
+            raise ValueError(f"{path} is not a new file of the plan")
+        probs = planlib.spec_problems(text)
+        if probs:
+            raise ValueError("The spec does not pass the checker: " + "; ".join(probs[:8]))
+        jid = f"spec:{path}"
+        with self.db() as c:
+            c.execute("INSERT OR REPLACE INTO jobs(id,kind,path,module,deps,status,attempts,agent,created,updated) "
+                      "VALUES(?,?,?,?,?,'CHECKING',1,'lead',?,?)",
+                      (jid, "spec", path, f["module"], json.dumps([f"spec:{d}" for d in f["depends_on"]]), time.time(), time.time()))
+        self._integrate(self.job(jid), {f["spec"]: text}, "Spec written by the lead; the spec checker passed.")
+        return {"integrated": jid}
+
+    def lessons_for(self, jid):
+        """(names, prompt text) of the lessons a job would receive; for checking that scoping works."""
+        j = self.job(jid)
+        f = next(x for x in self.plan()["files"] if x["path"] == j["path"])
+        out = {"spec": f["spec"], "describe": f["spec"], "test": f.get("test") or f["path"],
+               "chartest": f.get("test") or f["path"]}.get(j["kind"], f["path"])
+        picked = lessons.select(self._lessons(), j["kind"], out)
+        return [lz.name for lz in picked], lessons.render(picked)
+
+    def _arbiter_after(self):
+        try:
+            return max(0, int(compat.project_settings(self.root)["arbiter_after"]))
+        except (ValueError, TypeError):
+            return 0
+
+    def _arbitrate(self, jid, out_rel, log):
+        """A code job keeps failing its test: ask whether the test or the code contradicts the spec. Returns
+        (action, log): "fixed" (the test was corrected), "stop" (the spec itself looks wrong) or None (carry on,
+        with the arbiter's reasons added to the log as guidance)."""
+        j = self.job(jid)
+        f = next(x for x in self.plan()["files"] if x["path"] == j["path"])
+        test_rel = f.get("test")
+        counts = self.meta("arbiter") or {}
+        if not test_rel or counts.get(jid, 0) >= arbiter.MAX_PER_JOB or not arbiter.looks_like_test_failure(log):
+            return None, log
+        counts[jid] = counts.get(jid, 0) + 1
+        self.set_meta("arbiter", counts)
+        rd = lambda rel: compat.read_text(self.integ / rel) if rel and (self.integ / rel).exists() else ""
+        try:
+            r = self.provider.complete("You are a strict reviewer. The spec is the only authority.",
+                                       arbiter.prompt(rd(f["spec"]), test_rel, rd(test_rel), self.last_try.get(jid, ""), log),
+                                       cancel=self.cancel, max_tokens=16000, role="debug", attempt=1)
+        except Exception:   # an arbiter failure must never break the job it is trying to help
+            return None, log
+        self._set(jid, tin=j["tin"] + r.get("input_tokens", 0), tout=j["tout"] + r.get("output_tokens", 0))
+        v = arbiter.parse_verdict(r["text"])
+        if not v:
+            return None, log
+        note = f"ARBITER says {v['verdict']}: " + "; ".join(v["reasons"])
+        with self.integrate_lock:
+            self._append_devlog(f"{note[:700]} (job {jid})")
+            if v["lesson"]:
+                self._append_devlog(f"LESSON? {v['lesson']} (promote into lessons/ if general)")
+            self._commit(f"DEVLOG: arbiter on {jid}", ["DEVLOG.md"])
+        log = (log + "\n" + note)[-20000:]
+        if v["verdict"] == "spec":
+            self._set(jid, status="NEEDS_HUMAN", agent="", log=log + "\nArbiter: the spec itself looks wrong; a person must fix it.")
+            return "stop", log
+        if v["verdict"] in ("test", "both"):
+            try:
+                new = extract_file(r["text"], test_rel)
+                new = self._headed({"path": j["path"]}, test_rel, new)
+                old = rd(test_rel)
+                if (new != old and arbiter.keeps_enough_tests(old, new)
+                        and not lessons.violations(self._lessons(), "test", test_rel, new)):
+                    with self.integrate_lock:
+                        was = self.approved()
+                        compat.write_source(safe_path(self.integ, test_rel), new)
+                        self._append_devlog(f"ARBITER corrected test `{test_rel}` (job {jid}).")
+                        self._commit(f"SpecFlow arbiter: fix test {test_rel}", [test_rel, "DEVLOG.md"])
+                    if was:
+                        self.approve(True)   # same reviewed intent, corrected expectations; recorded in DEVLOG
+                    self._set(jid, attempts=0, log=log + "\nArbiter corrected the test; retrying the code against it.")
+                    return "fixed", log
+            except ValueError:
+                pass   # no usable corrected file: fall through to guidance only
+        return None, log
 
     def _finish(self, j, out_rel, reply_text):
         try:
             content = extract_file(reply_text, out_rel)
             self.last_try[j["id"]] = content
+            bad = lessons.violations(self._lessons(), j["kind"], out_rel, content)
+            if bad:
+                raise ValueError("known mistake from lessons/ (nothing was run): " + "; ".join(bad[:6]))
             if j["kind"] in ("code", "test", "chartest"):
                 content = self._headed(j, out_rel, content)
             ok, log = self._check(j, out_rel, content)
