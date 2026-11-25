@@ -21,7 +21,7 @@ import fnmatch
 import re
 from pathlib import Path
 
-BUDGET = 14000
+BUDGET = 24000
 EXT_LANG = {".rs": "rust", ".ts": "ts", ".tsx": "ts", ".js": "ts", ".mjs": "ts", ".jsx": "ts", ".py": "python",
             ".astro": "astro", ".css": "css", ".html": "html", ".sql": "sql"}
 KIND_ALIAS = {"describe": "spec", "chartest": "test"}

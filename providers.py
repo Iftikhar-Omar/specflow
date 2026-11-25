@@ -162,7 +162,7 @@ def post_stream(url, headers, payload, idle, total, backoff, cancel=None):
         if cancel is not None and cancel.is_set():
             raise ProviderError("Cancelled")
         t0 = time.time()
-        text, finish, usage = [], None, {}
+        text, finish, usage, done = [], None, {}, False
         try:
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=idle) as r:
@@ -176,6 +176,7 @@ def post_stream(url, headers, payload, idle, total, backoff, cancel=None):
                         continue
                     chunk = line[5:].strip()
                     if chunk == "[DONE]":
+                        done = True
                         break
                     try:
                         ev = json.loads(chunk)
@@ -189,8 +190,8 @@ def post_stream(url, headers, payload, idle, total, backoff, cancel=None):
                             text.append(d["content"])
                         if ch.get("finish_reason"):
                             finish = ch["finish_reason"]
-            if finish is None and not text:
-                raise OSError("stream ended with nothing")
+            if finish is None and not done:
+                raise OSError("stream ended early")   # a cut connection must be retried, never returned as a short reply
             return {"choices": [{"message": {"content": "".join(text)}, "finish_reason": finish}], "usage": usage,
                     "_secs": time.time() - t0}
         except urllib.error.HTTPError as e:

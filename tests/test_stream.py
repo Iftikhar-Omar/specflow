@@ -60,6 +60,14 @@ class StreamTests(unittest.TestCase):
         self.assertIn("cut off", str(cm.exception))
         srv.shutdown()
 
+    def test_a_stream_that_ends_without_finish_is_retried_then_fails(self):
+        def body(h):
+            ev(h.wfile, {"choices": [{"delta": {"content": "partial"}}]})   # connection closes: no finish_reason, no [DONE]
+        srv = server(body)
+        with self.assertRaises(providers.ProviderError):
+            self.prov(srv, backoff=0.01).complete("s", "p")
+        srv.shutdown()
+
     def test_a_stalled_stream_fails_after_the_idle_time(self):
         def body(h):
             ev(h.wfile, {"choices": [{"delta": {"content": "a"}}]})
