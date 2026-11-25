@@ -40,16 +40,23 @@ TEMPLATE = {
         "alibaba-token-plan": {"type": "openai", "base_url": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
                                "model": "qwen3.8-max", "key_env": "ALIBABA_TOKEN_PLAN_API_KEY", "free": True,
                                "price_in_per_mtok": 0, "price_out_per_mtok": 0,
-                               "max_parallel": 2, "max_calls": 300,
+                               "max_parallel": 2, "max_calls": 300, "max_tokens": 32000, "timeout": 600,
                                "_note": "Plan quota, not per-token prices: max_calls caps a run. Check the plan's terms "
                                         "allow automated use before running a batch."},
     },
     "roles": {"plan": "strong", "spec": "strong", "test": "strong", "code": "cheap", "debug": "strong"},
 }
 
+# Variables a CLI needs to reach the network through a proxy and trust its certificate (names only, never values).
+PROXY_ENV = ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
+             "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE")
+
 CLI_PRESETS = {  # verify flags against `claude --help` on your machine; update here if they change
     "claude": {"command": ["claude", "-p", "--output-format", "json", "--permission-mode", "dontAsk"],
-               "model_flag": "--model", "parse": "claude-json"},
+               "model_flag": "--model", "parse": "claude-json", "env_passthrough": PROXY_ENV},
+    # Qwen Code (npm i -g @qwen-code/qwen-code). UNVERIFIED flags: check `qwen --help`, and the endpoint settings go in the
+    # profile's "env" (OPENAI_BASE_URL, OPENAI_API_KEY, OPENAI_MODEL).
+    "qwen": {"command": ["qwen", "-p"], "model_flag": "--model", "parse": "text", "env_passthrough": PROXY_ENV},
     "custom": {"command": [], "model_flag": "", "parse": "text"},
 }
 
@@ -59,18 +66,21 @@ class CliProvider:
     name = "cli"
 
     def __init__(self, command, model="", model_flag="", parse="text", timeout=900, env_passthrough=(),
-                 max_calls=None, budget=None, tag="cli"):
+                 max_calls=None, budget=None, tag="cli", env=None):
         if not command:
             raise ProviderError("CLI profile needs a command")
         self.command = compat.win_argv(list(command)) + ([model_flag, model] if model and model_flag else [])
         self.model, self.parse, self.timeout, self.max_calls = model or command[0], parse, timeout, max_calls
         self.env_passthrough, self.budget, self.tag, self.calls = tuple(env_passthrough), budget, tag, 0
+        self.extra_env = {str(k): str(v) for k, v in (env or {}).items()}   # fixed, non-secret settings (base URL, model)
         self._lock = threading.Lock()
 
     def _env(self):
         keep = {"PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP",
                 "LANG", "LC_ALL", "XDG_CONFIG_HOME"} | set(self.env_passthrough)
-        return {k: v for k, v in os.environ.items() if k in keep}
+        env = {k: v for k, v in os.environ.items() if k in keep}
+        env.update(self.extra_env)
+        return env
 
     def complete(self, system, prompt, cancel=None, max_tokens=16000, **_):
         with self._lock:
@@ -126,8 +136,10 @@ class CliProvider:
 
 
 class _Profile:
-    def __init__(self, name, provider, max_parallel):
+    def __init__(self, name, provider, max_parallel, max_tokens=None, max_context_chars=None):
         self.name, self.provider, self.sem = name, provider, threading.BoundedSemaphore(max(1, int(max_parallel)))
+        self.max_tokens = max_tokens   # per-profile output limit; None = whatever the caller asks for
+        self.max_context_chars = max_context_chars   # per-profile input limit; None = the fleet's default
 
 
 class Router:
@@ -144,6 +156,10 @@ class Router:
             role = "debug"
         return self.profiles[self.roles.get(role) or self.roles["code"]]
 
+    def context_limit(self, role, attempt=1):
+        """Characters of required context this role's profile accepts, or None for the fleet default."""
+        return self.profile_for(role, attempt).max_context_chars
+
     def label(self, role, attempt=1):
         p = self.profile_for(role, attempt)
         return f"{p.name} · {p.provider.model}"
@@ -151,7 +167,7 @@ class Router:
     def complete(self, system, prompt, cancel=None, max_tokens=16000, role="code", attempt=1, **_):
         prof = self.profile_for(role, attempt)
         with prof.sem:
-            r = prof.provider.complete(system, prompt, cancel=cancel, max_tokens=max_tokens)
+            r = prof.provider.complete(system, prompt, cancel=cancel, max_tokens=prof.max_tokens or max_tokens)
         r["profile"] = prof.name
         return r
 
@@ -217,13 +233,15 @@ def load(root, state_dir, env=os.environ):
                 if t == "anthropic":
                     prov = providers.AnthropicProvider(key, c["model"], pin, pout, budget, tag=name,
                                                        trusted=c.get("trusted_host") is True, max_calls=c.get("max_calls"),
+                                                       timeout=c.get("timeout", 300), extra_body=c.get("extra_body"),
                                                        **({"url": c["url"]} if c.get("url") else {}))
                 else:
                     if not c.get("base_url") or "YOUR-" in c["base_url"]:
                         problems.append(f"Profile '{name}': set base_url")
                         continue
                     prov = providers.OpenAICompatProvider(key, c["model"], pin, pout, budget, c["base_url"], tag=name,
-                                                          trusted=c.get("trusted_host") is True, max_calls=c.get("max_calls"))
+                                                          trusted=c.get("trusted_host") is True, max_calls=c.get("max_calls"),
+                                                          timeout=c.get("timeout", 300), extra_body=c.get("extra_body"))
             elif t == "cli":
                 preset = CLI_PRESETS.get(c.get("preset", "custom"))
                 if preset is None:
@@ -237,15 +255,24 @@ def load(root, state_dir, env=os.environ):
                     problems.append(f"Profile '{name}': '{command[0]}' is not installed or not on PATH")
                     continue
                 prov = CliProvider(command, c.get("model", ""), c.get("model_flag", preset["model_flag"]),
-                                   c.get("parse", preset["parse"]), env_passthrough=c.get("env_passthrough", ()),
-                                   max_calls=c.get("max_calls"), budget=budget, tag=name)
+                                   c.get("parse", preset["parse"]), timeout=c.get("timeout", 900),
+                                   env_passthrough=tuple(preset.get("env_passthrough", ())) + tuple(c.get("env_passthrough", ())),
+                                   max_calls=c.get("max_calls"), budget=budget, tag=name, env=c.get("env"))
             else:
                 problems.append(f"Profile '{name}': type must be anthropic, openai or cli")
                 continue
         except ProviderError as e:
             problems.append(f"Profile '{name}': {e}")
             continue
-        profs[name] = _Profile(name, prov, c.get("max_parallel", 4 if t == "cli" else 8))
+        mt = c.get("max_tokens")
+        if mt is not None and (not isinstance(mt, int) or isinstance(mt, bool) or not 256 <= mt <= 1_000_000):
+            problems.append(f"Profile '{name}': max_tokens must be a whole number between 256 and 1000000")
+            continue
+        mc = c.get("max_context_chars")
+        if mc is not None and (not isinstance(mc, int) or isinstance(mc, bool) or not 10_000 <= mc <= 4_000_000):
+            problems.append(f"Profile '{name}': max_context_chars must be a whole number between 10000 and 4000000")
+            continue
+        profs[name] = _Profile(name, prov, c.get("max_parallel", 4 if t == "cli" else 8), mt, mc)
     roles = dict(cfg.get("roles") or {})
     for r in ("spec", "test", "code"):
         if r not in roles:

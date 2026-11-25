@@ -523,9 +523,13 @@ class Fleet:
         if upstream:
             parts.append("UPSTREAM CONTRACTS (headers + signatures only):\n" + "\n".join(upstream))
         required = "\n\n".join(parts)
-        if len(required) > MAX_CONTEXT:
-            raise ContextTooLarge(f"This job's required context is {len(required):,} characters; the limit is {MAX_CONTEXT:,}. "
-                                  "Nothing was sent. Split this file or its upstream files into smaller files in the plan.")
+        limit = MAX_CONTEXT
+        if hasattr(self.provider, "context_limit"):   # a profile may set its own (models with large windows)
+            limit = self.provider.context_limit(routing.KIND_ROLE.get(kind, "code"), j["attempts"] + 1) or MAX_CONTEXT
+        if len(required) > limit:
+            raise ContextTooLarge(f"This job's required context is {len(required):,} characters; the limit is {limit:,}. "
+                                  "Nothing was sent. Split this file or its upstream files into smaller files in the plan, "
+                                  "or raise \"max_context_chars\" on the profile if the model's window allows it.")
         if kind in ("code", "chartest") and read(out):
             parts.append(f"CURRENT CONTENT OF {out}:\n" + read(out)[:30_000])
         if j["log"] and j["attempts"]:

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.11.0 — 2026-11-25
+
+More flexible model profiles, mainly for reasoning models (their thinking counts against the output limit, and the
+old fixed 16,000 cut replies off).
+- **`max_tokens` per profile** (whole number, 256 to 1,000,000). It overrides the caller's limit for that profile.
+  The "Reply was cut off" error now names the remedy.
+- **`timeout` per profile** (seconds; 300 for API profiles, 900 for CLI profiles).
+- **`extra_body` for API profiles**: extra JSON fields sent with every request, for provider switches such as a
+  thinking toggle. The profile's own `model`, `max_tokens`, `system` and `messages` always win.
+- **CLI profiles**: `env` (fixed, non-secret variables such as a base URL and model, for pointing `claude` or `qwen` at
+  another provider) and `env_passthrough`. The `claude` and `qwen` presets pass the proxy and certificate variables
+  (`HTTPS_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, ...), which a cloud sandbox needs. The `qwen` preset's flags
+  are UNVERIFIED.
+- **`max_context_chars` per profile** (10,000 to 4,000,000; default 60,000): the input limit for models with large windows.
+- **`agent sync`**: the headless CLI had no way to bring a batch up to date after a commit to main, so `accept` could not
+  finish. It rebases the batch onto main; run `checkpoint` again before `accept`.
+- 6 new tests.
+
+
 ## 0.10.1 — 2026-11-24
 
 - Custom checks: `{test_name}` placeholder (the test file's name, for runners such as vitest that filter relative to

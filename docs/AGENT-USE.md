@@ -51,6 +51,12 @@ fails every code job while other new tests are still waiting for their code.
  "roles": {"plan": "qwen", "spec": "qwen", "test": "qwen", "code": "qwen", "debug": "qwen"}}
 ```
 
+- Optional per profile: `max_tokens` (raise it for reasoning models, e.g. 32000), `max_context_chars` (default 60000; raise it
+  for models with large windows), `timeout` (seconds), and for API
+  profiles `extra_body` (extra JSON fields sent with each request, for example a provider's thinking switch).
+- A `cli` profile runs an agent such as `claude -p` in an empty scratch folder. Point it at another provider with
+  `env`, for example `{"ANTHROPIC_BASE_URL": "...", "ANTHROPIC_AUTH_TOKEN": "dummy", "ANTHROPIC_MODEL": "..."}`. A CLI
+  adds start-up time and a large built-in prompt to every job, so prefer an API profile for single-file jobs.
 - `free: true` is for plan or subscription quota: no prices are needed, and `max_calls` caps a run.
 - Keys go only to known model hosts unless a profile says `"trusted_host": true`.
 - In a cloud session whose network proxy injects the credential, set the key variable to any dummy value; the proxy replaces it.
@@ -66,7 +72,7 @@ Then run `python3 specflow.py init --repo PROJECT` once. It adds `.factory/` to 
 3. Run `agent enqueue tests` and run again. Each new test must fail for the right reason before it counts.
 4. The lead reviews the specs and tests in `.factory/integration`, then runs `agent approve`. Approval is tied to their exact content.
 5. Run `agent enqueue code` and run again. Each file must pass its check in its own worktree.
-6. Run `agent checkpoint`, then `agent accept`. Merging failing code needs `--waive-reason "<why>"`, which is recorded.
+6. Run `agent checkpoint`, then `agent accept`. If `accept` says main moved (you committed during the batch), run `agent sync`, then `agent checkpoint` again, then `accept`. Merging failing code needs `--waive-reason "<why>"`, which is recorded.
 7. Use `agent status` at any time. `needs_human` lists jobs that stopped, each with the end of its log.
 
 Workflow 3 (`agent enqueue adopt`, `agent headers`) brings existing files under SpecFlow. Run `python3 specflow.py scan --repo PROJECT` first to see the cost.

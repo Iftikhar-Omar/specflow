@@ -8,7 +8,7 @@
     python specflow.py agent --repo PATH prompt JOB_ID             # print a job's exact context packet
     python specflow.py agent --repo PATH reply JOB_ID FILE|-       # check + integrate a reply (manual seam)
     python specflow.py agent --repo PATH run [--consent]           # dispatch queued jobs to the configured models
-    python specflow.py agent --repo PATH approve | checkpoint | headers | continue
+    python specflow.py agent --repo PATH approve | checkpoint | headers | continue | sync   # sync: main moved, rebase the batch
     python specflow.py agent --repo PATH accept [--waive-reason TEXT]
 
 Every command prints one JSON object. Nothing is pushed or deployed; `accept` only fast-forwards the local branch."""
@@ -50,7 +50,7 @@ def main(argv=None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", type=Path, default=Path("."))
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for n in ("status", "approve", "checkpoint", "headers", "continue"):
+    for n in ("status", "approve", "checkpoint", "headers", "continue", "sync"):
         sub.add_parser(n)
     sub.add_parser("plan-apply").add_argument("file", type=Path)
     sub.add_parser("enqueue").add_argument("phase", choices=("specs", "tests", "code", "adopt"))
@@ -102,6 +102,8 @@ def main(argv=None) -> int:
                 if c.fleet.thread.is_alive():
                     c.fleet.pause(); c.fleet.thread.join(timeout=600)
                 out = _status(c)
+        elif a.cmd == "sync":   # main moved during the batch (for example the lead committed a setting): rebase, then re-check
+            out = c.fleet.sync()
         elif a.cmd == "approve":
             c.fleet.approve(True); out = {"approved": c.fleet.approved()}
         elif a.cmd == "checkpoint":

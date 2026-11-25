@@ -114,6 +114,18 @@ class OpenAICompatTests(unittest.TestCase):
         with self.assertRaises(providers.ProviderError):
             self.prov().complete("s", "p", max_tokens=10)
 
+    def test_extra_body_is_sent_and_cut_off_message_names_the_remedy(self):
+        FakeOpenAI.script = [self.ok(), self.ok(reason="length")]
+        p = providers.OpenAICompatProvider("k", "m", 0, 0, providers.Budget(Path(self.tmp.name) / "u.json", 1.0), self.base,
+                                           backoff=0.01, tag="t", extra_body={"enable_thinking": False, "model": "ignored"})
+        p.complete("s", "p", max_tokens=10)
+        body = FakeOpenAI.seen[0][2]
+        self.assertIs(body["enable_thinking"], False)
+        self.assertEqual(body["model"], "m")                       # the profile's own fields always win
+        with self.assertRaises(providers.ProviderError) as cm:
+            p.complete("s", "p", max_tokens=10)
+        self.assertIn("max_tokens", str(cm.exception))
+
     def test_https_rule(self):
         with self.assertRaises(providers.ProviderError):
             providers.OpenAICompatProvider("k", "m", 1, 1, None, "http://example.com/v1")
@@ -165,6 +177,20 @@ class CliTests(unittest.TestCase):
         self.assertLess(time.time() - t0, 10)
         with self.assertRaises(providers.ProviderError):
             routing.CliProvider(["definitely-not-a-real-command-xyz"]).complete("s", "p")
+
+
+class CliEnvTests(unittest.TestCase):
+    def test_profile_env_is_set_and_only_named_variables_pass(self):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        script = Path(tmp.name) / "env_agent.py"
+        script.write_text("import os, sys, json\nsys.stdin.read()\n"
+                          "print(json.dumps({'result': json.dumps({k: os.environ.get(k) for k in ('BASE_X', 'HTTPS_PROXY', 'SECRET_Y')})}))\n")
+        os.environ["HTTPS_PROXY"] = "http://proxy.invalid:1"; os.environ["SECRET_Y"] = "s"
+        self.addCleanup(os.environ.pop, "HTTPS_PROXY", None); self.addCleanup(os.environ.pop, "SECRET_Y", None)
+        prov = routing.CliProvider([sys.executable, str(script)], parse="claude-json", env={"BASE_X": "https://e.invalid"},
+                                   env_passthrough=("HTTPS_PROXY",))
+        got = json.loads(prov.complete("s", "p")["text"])
+        self.assertEqual(got, {"BASE_X": "https://e.invalid", "HTTPS_PROXY": "http://proxy.invalid:1", "SECRET_Y": None})
 
 
 class RouterTests(unittest.TestCase):
@@ -273,6 +299,46 @@ class EscalationTests(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             self.f.start()
         self.assertIn("Tick the box", str(cm.exception))
+
+
+class ProfileLimitsTests(unittest.TestCase):
+    def test_profile_max_tokens_overrides_the_callers_and_config_is_validated(self):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        asked = []
+        class P(providers.FakeProvider):
+            def complete(self, system, prompt, cancel=None, max_tokens=16000, **kw):
+                asked.append(max_tokens); return super().complete(system, prompt, cancel, max_tokens, **kw)
+        wide = routing._Profile("wide", P(lambda p, n: "x"), 2, max_tokens=32000)
+        plain = routing._Profile("plain", P(lambda p, n: "x"), 2)
+        budget = providers.Budget(Path(tmp.name) / "u.json", 1.0)
+        r = routing.Router({"wide": wide, "plain": plain}, {"spec": "wide", "test": "plain", "code": "plain", "debug": "plain"}, 3, budget)
+        r.complete("s", "p", max_tokens=16000, role="spec"); r.complete("s", "p", max_tokens=16000, role="test")
+        self.assertEqual(asked, [32000, 16000])
+        root = Path(tmp.name)
+        def load(mt):
+            cfg = {"budget_usd": 1, "profiles": {"a": {"type": "openai", "base_url": "https://x.maas.aliyuncs.com/v1",
+                   "model": "m", "key_env": "K_TEST", "free": True, "max_tokens": mt, "timeout": 600,
+                   "extra_body": {"enable_thinking": False}}}, "roles": {"spec": "a", "test": "a", "code": "a"}}
+            (root / routing.CONFIG_FILE).write_text(json.dumps(cfg))
+            return routing.load(root, root / "state", env={"K_TEST": "k"})
+        prov, problems = load(32000)
+        self.assertEqual(problems, []); self.assertEqual(prov.profiles["a"].max_tokens, 32000)
+        self.assertEqual(prov.profiles["a"].provider.timeout, 600)
+        self.assertEqual(prov.profiles["a"].provider.extra_body, {"enable_thinking": False})
+        for bad in (10, "big", True, 5_000_000):
+            self.assertTrue(any("max_tokens" in x for x in load(bad)[1]), bad)
+
+    def test_profile_context_limit(self):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        budget = providers.Budget(Path(tmp.name) / "u.json", 1.0)
+        big = routing._Profile("big", providers.FakeProvider(lambda p, n: "x"), 1, max_context_chars=300_000)
+        small = routing._Profile("small", providers.FakeProvider(lambda p, n: "x"), 1)
+        r = routing.Router({"big": big, "small": small}, {"spec": "small", "test": "small", "code": "big", "debug": "big"}, 3, budget)
+        self.assertEqual((r.context_limit("code"), r.context_limit("spec")), (300_000, None))
+        cfg = {"budget_usd": 1, "profiles": {"a": {"type": "openai", "base_url": "https://x.maas.aliyuncs.com/v1", "model": "m",
+               "key_env": "K_TEST", "free": True, "max_context_chars": 5}}, "roles": {"spec": "a", "test": "a", "code": "a"}}
+        root = Path(tmp.name); (root / routing.CONFIG_FILE).write_text(json.dumps(cfg))
+        self.assertTrue(any("max_context_chars" in x for x in routing.load(root, root / "s", env={"K_TEST": "k"})[1]))
 
 
 if __name__ == "__main__":
