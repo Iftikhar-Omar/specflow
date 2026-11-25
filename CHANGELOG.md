@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.12.0 — 2026-11-25
+
+Less rework: the same mistakes no longer repeat, and a wrong test no longer burns five code attempts.
+- **Scoped lessons** (`lessons/*.md`, folder set by `lessons_dir`): each file says which jobs it applies to (`kind`
+  spec, test or code; `lang` by file extension; `paths` globs). Only matching lessons go into a job's prompt, capped at
+  3,000 characters, so a lesson for Rust tests never reaches a TypeScript spec. `_proposed.md` and `README.md` are
+  not applied. `agent lessons JOB` shows which lessons a job receives.
+- **Reject patterns**: a lesson may list regular expressions with a message. A reply that matches one is refused before
+  anything runs (the message names the lesson and the line), which costs one model call instead of a build.
+- **Arbiter** (`arbiter_after` in `specflow.project.json`, 0 = off): when a code job fails its test `arbiter_after`
+  times, the `debug` model is given the spec, test, code and failure output and decides whether the TEST, the CODE or
+  the SPEC is wrong. A wrong test is corrected automatically (it may not drop more than 30% of the tests; approval is
+  renewed; every edit is logged in `DEVLOG.md` with a `LESSON?` line to promote), wrong code gets the reasons as
+  guidance, and a wrong spec stops the job at once instead of after five attempts. At most 2 arbiter calls per job.
+- **`agent spec PATH FILE`**: a spec written by a person (or the lead agent) instead of a model. It passes the same spec
+  checker, is committed, and the file's spec job is marked done, so tests and code start from it.
+- 11 new tests (lessons, arbiter, lead specs); 185 tests pass.
+
 ## 0.11.0 — 2026-11-25
 
 More flexible model profiles, mainly for reasoning models (their thinking counts against the output limit, and the
