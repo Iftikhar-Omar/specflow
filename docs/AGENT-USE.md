@@ -51,7 +51,8 @@ fails every code job while other new tests are still waiting for their code.
  "roles": {"plan": "qwen", "spec": "qwen", "test": "qwen", "code": "qwen", "debug": "qwen"}}
 ```
 
-- Optional per profile: `max_tokens` (raise it for reasoning models, e.g. 32000), `timeout` (seconds), and for API
+- Optional per profile: `max_tokens` (raise it for reasoning models, e.g. 32000), `max_context_chars` (default 60000; raise it
+  for models with large windows), `timeout` (seconds), and for API
   profiles `extra_body` (extra JSON fields sent with each request, for example a provider's thinking switch).
 - A `cli` profile runs an agent such as `claude -p` in an empty scratch folder. Point it at another provider with
   `env`, for example `{"ANTHROPIC_BASE_URL": "...", "ANTHROPIC_AUTH_TOKEN": "dummy", "ANTHROPIC_MODEL": "..."}`. A CLI

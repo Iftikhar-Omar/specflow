@@ -136,9 +136,10 @@ class CliProvider:
 
 
 class _Profile:
-    def __init__(self, name, provider, max_parallel, max_tokens=None):
+    def __init__(self, name, provider, max_parallel, max_tokens=None, max_context_chars=None):
         self.name, self.provider, self.sem = name, provider, threading.BoundedSemaphore(max(1, int(max_parallel)))
         self.max_tokens = max_tokens   # per-profile output limit; None = whatever the caller asks for
+        self.max_context_chars = max_context_chars   # per-profile input limit; None = the fleet's default
 
 
 class Router:
@@ -154,6 +155,10 @@ class Router:
         if role == "code" and attempt > self.escalate_after and "debug" in self.roles:
             role = "debug"
         return self.profiles[self.roles.get(role) or self.roles["code"]]
+
+    def context_limit(self, role, attempt=1):
+        """Characters of required context this role's profile accepts, or None for the fleet default."""
+        return self.profile_for(role, attempt).max_context_chars
 
     def label(self, role, attempt=1):
         p = self.profile_for(role, attempt)
@@ -263,7 +268,11 @@ def load(root, state_dir, env=os.environ):
         if mt is not None and (not isinstance(mt, int) or isinstance(mt, bool) or not 256 <= mt <= 1_000_000):
             problems.append(f"Profile '{name}': max_tokens must be a whole number between 256 and 1000000")
             continue
-        profs[name] = _Profile(name, prov, c.get("max_parallel", 4 if t == "cli" else 8), mt)
+        mc = c.get("max_context_chars")
+        if mc is not None and (not isinstance(mc, int) or isinstance(mc, bool) or not 10_000 <= mc <= 4_000_000):
+            problems.append(f"Profile '{name}': max_context_chars must be a whole number between 10000 and 4000000")
+            continue
+        profs[name] = _Profile(name, prov, c.get("max_parallel", 4 if t == "cli" else 8), mt, mc)
     roles = dict(cfg.get("roles") or {})
     for r in ("spec", "test", "code"):
         if r not in roles:

@@ -328,6 +328,18 @@ class ProfileLimitsTests(unittest.TestCase):
         for bad in (10, "big", True, 5_000_000):
             self.assertTrue(any("max_tokens" in x for x in load(bad)[1]), bad)
 
+    def test_profile_context_limit(self):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        budget = providers.Budget(Path(tmp.name) / "u.json", 1.0)
+        big = routing._Profile("big", providers.FakeProvider(lambda p, n: "x"), 1, max_context_chars=300_000)
+        small = routing._Profile("small", providers.FakeProvider(lambda p, n: "x"), 1)
+        r = routing.Router({"big": big, "small": small}, {"spec": "small", "test": "small", "code": "big", "debug": "big"}, 3, budget)
+        self.assertEqual((r.context_limit("code"), r.context_limit("spec")), (300_000, None))
+        cfg = {"budget_usd": 1, "profiles": {"a": {"type": "openai", "base_url": "https://x.maas.aliyuncs.com/v1", "model": "m",
+               "key_env": "K_TEST", "free": True, "max_context_chars": 5}}, "roles": {"spec": "a", "test": "a", "code": "a"}}
+        root = Path(tmp.name); (root / routing.CONFIG_FILE).write_text(json.dumps(cfg))
+        self.assertTrue(any("max_context_chars" in x for x in routing.load(root, root / "s", env={"K_TEST": "k"})[1]))
+
 
 if __name__ == "__main__":
     unittest.main()

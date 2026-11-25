@@ -13,7 +13,8 @@ old fixed 16,000 cut replies off).
   another provider) and `env_passthrough`. The `claude` and `qwen` presets pass the proxy and certificate variables
   (`HTTPS_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, ...), which a cloud sandbox needs. The `qwen` preset's flags
   are UNVERIFIED.
-- 5 new tests; 174 tests pass.
+- **`max_context_chars` per profile** (10,000 to 4,000,000; default 60,000): the input limit for models with large windows.
+- 6 new tests.
 
 
 ## 0.10.1 — 2026-11-24
