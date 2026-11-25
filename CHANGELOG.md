@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.1 — 2026-11-25
+
+- **Failed attempts are kept** in `.factory/attempts/` and `agent attempt JOB` prints the last one, so a person can fix the
+  few wrong lines and send the file back with `prompt` + `reply` instead of rewriting it from nothing.
+
 ## 0.12.0 — 2026-11-25
 
 Less rework: the same mistakes no longer repeat, and a wrong test no longer burns five code attempts.
