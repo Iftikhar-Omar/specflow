@@ -241,7 +241,8 @@ def load(root, state_dir, env=os.environ):
                         continue
                     prov = providers.OpenAICompatProvider(key, c["model"], pin, pout, budget, c["base_url"], tag=name,
                                                           trusted=c.get("trusted_host") is True, max_calls=c.get("max_calls"),
-                                                          timeout=c.get("timeout", 300), extra_body=c.get("extra_body"))
+                                                          timeout=c.get("timeout", 300), extra_body=c.get("extra_body"),
+                                                          stream=c.get("stream", False), idle=c.get("idle_timeout", 90))
             elif t == "cli":
                 preset = CLI_PRESETS.get(c.get("preset", "custom"))
                 if preset is None:

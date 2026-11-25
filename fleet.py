@@ -543,7 +543,13 @@ class Fleet:
         if j["log"] and j["attempts"]:
             if self.last_try.get(j["id"]):
                 parts.append(f"THE LAST ATTEMPT AT {out} (it failed):\n" + self.last_try[j["id"]][:30_000])
-            parts.append("YOUR PREVIOUS ATTEMPT FAILED. Fix exactly this:\n" + j["log"][-4000:])
+            parts.append("YOUR PREVIOUS ATTEMPT FAILED. Fix exactly this:\n" + j["log"][-10000:])
+            allerr = lessons.compact_errors(j["log"][-60_000:])
+            if allerr:
+                parts.append(allerr)
+            hints = lessons.api_hints(lessons.select(self._lessons(), kind, out), j["log"][-60_000:])
+            if hints:
+                parts.append(hints)
         body = "\n\n".join(parts)
         if len(body) > MAX_CONTEXT:  # only optional retry material can push past the limit: trim that, say so
             body = body[:MAX_CONTEXT] + "\n[older retry material trimmed]"
@@ -729,17 +735,21 @@ class Fleet:
         return None, log
 
     def _finish(self, j, out_rel, reply_text):
+        fixed = 0
         try:
             content = extract_file(reply_text, out_rel)
+            content, fixed = lessons.autofix(self._lessons(), j["kind"], out_rel, content)
             self.last_try[j["id"]] = content
             bad = lessons.violations(self._lessons(), j["kind"], out_rel, content)
             if bad:
-                raise ValueError("known mistake from lessons/ (nothing was run): " + "; ".join(bad[:6]))
+                raise ValueError("known mistake from lessons/ (nothing was run): " + "; ".join(bad[:60]))
             if j["kind"] in ("code", "test", "chartest"):
                 content = self._headed(j, out_rel, content)
             ok, log = self._check(j, out_rel, content)
         except (ValueError, RuntimeError) as e:
             ok, log = False, f"Reply rejected: {e}"
+        if fixed:
+            log = f"(auto-corrected {fixed} known mistakes from lessons/ before checking)\n" + log
         attempt_log = (self.job(j["id"])["log"] + f"\n[attempt {j['attempts']}] {log}")[-20000:]
         if not ok and j["kind"] in ("code", "test") and self.last_try.get(j["id"]):
             self._keep_attempt(j["id"], self.last_try[j["id"]])

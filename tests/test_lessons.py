@@ -197,6 +197,31 @@ class FleetLessonTests(unittest.TestCase):
         self.assertTrue(deps and all(d == [] for d in deps))
         self.assertTrue(any(x["depends_on"] for x in f.plan()["files"]))   # the plan itself still has the dependency
 
+    def test_compiler_errors_pull_in_the_real_api_of_the_type(self):
+        lz = lessons.parse("api", "---\napplies: lang=rust\n---\n- `impl Paisa`: fn new(value: i64) -> Paisa; fn value(self) -> i64\n- `enum Currency` variants: Bdt\n")
+        log = "error[E0599]: no method named `get` found for struct `Paisa` in the current scope\n" \
+              "error[E0599]: no variant or associated item named `Taka` found for enum `Currency` in the current scope\n" \
+              "error[E0599]: no method named `x` found for reference `&domain::Order` in the current scope\n"
+        out = lessons.api_hints([lz], log)
+        self.assertIn("fn value(self) -> i64", out)
+        self.assertIn("variants: Bdt", out)
+        self.assertEqual(lessons.api_hints([lz], "all good"), "")
+
+    def test_every_compiler_error_is_listed_once(self):
+        log = "error[E0599]: no method named `get` found for struct `Paisa`\n  --> src/a.rs:10:5\n   |\nerror[E0599]: no method named `get` found for struct `Paisa`\n  --> src/a.rs:10:5\nerror: could not compile `x` due to 2 previous errors\nerror[E0308]: mismatched types\n  --> src/b.rs:3:1\n"
+        out = lessons.compact_errors(log)
+        self.assertEqual(out.count("src/a.rs:10:5"), 1)
+        self.assertIn("src/b.rs:3:1: mismatched types [E0308]", out)
+        self.assertNotIn("could not compile", out)
+        self.assertEqual(lessons.compact_errors("ok"), "")
+
+    def test_fix_rules_rewrite_mechanical_mistakes_but_not_comments(self):
+        lz = lessons.parse("fixes", "---\napplies: lang=rust\nfix:\n  - \\b(amount|price)\\.get\\(\\) => \\1.value()\n---\n- body\n")
+        text, n = lessons.autofix([lz], "code", "a.rs", "let a = x.amount.get();\n// price.get() stays\nlet b = y.price.get();")
+        self.assertEqual(n, 2)
+        self.assertEqual(text, "let a = x.amount.value();\n// price.get() stays\nlet b = y.price.value();")
+        self.assertEqual(lessons.autofix([lz], "code", "a.py", "x.amount.get()")[1], 0)   # lang scope still applies
+
 
 if __name__ == "__main__":
     unittest.main()
