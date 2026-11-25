@@ -31,7 +31,8 @@ PROTECTED_DIR_NAMES = {"private", ".venv", "venv", "env"}   # never offered as j
 IMMUTABLE_DIR_NAMES = {"vendor", "third_party", "migrations"}   # evidence, not editable source (F-22)
 HEADER_STYLES = ("codedna", "file-directory", "none")
 DEFAULTS = {"spec_dir": None, "docs_dir": None, "protected": [], "immutable": [], "provision": [], "python": "",
-            "header_style": "codedna", "rewrite_existing_specs": False, "lessons_dir": "lessons", "arbiter_after": 0}
+            "header_style": "codedna", "rewrite_existing_specs": False, "lessons_dir": "lessons", "arbiter_after": 0,
+            "spec_parallel": False}
 
 
 # ---------- text I/O (F-18) ----------

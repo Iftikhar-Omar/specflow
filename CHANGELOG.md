@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.0 — 2026-11-25
+
+- **`spec_parallel`** (project setting, default false): spec jobs no longer wait for the specs of the files they depend on, so
+  all of them run at once. Measured on a 10-file batch: the spec phase kept 1.2 of 6 model streams busy because specs ran in a
+  dependency chain, while one stream does about 100 tokens/s and 12 streams in parallel scale almost linearly.
+
 ## 0.12.1 — 2026-11-25
 
 - **Failed attempts are kept** in `.factory/attempts/` and `agent attempt JOB` prints the last one, so a person can fix the

@@ -297,7 +297,10 @@ class Fleet:
         if phase == "specs":
             for f in files.values():
                 if not f["existing"]:
-                    new.append(("spec", f, [f"spec:{d}" for d in f["depends_on"]]))
+                    # spec_parallel: every spec job may start at once; the dependency's interface is then whatever its
+                    # spec already holds (the plan's purposes carry the contract), instead of waiting for it (F-speed).
+                    new.append(("spec", f, [] if compat.project_settings(self.root).get("spec_parallel")
+                                else [f"spec:{d}" for d in f["depends_on"]]))
         elif phase == "tests":
             if not all_done("spec", lambda f: not f["existing"]):
                 raise ValueError("Write and integrate all specs before tests (specs come first)")
