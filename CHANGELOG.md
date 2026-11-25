@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.14.0 — 2026-11-25
+
+- **Streaming model calls** (profile setting `"stream": true`, `"idle_timeout"` seconds, default 90) for OpenAI-compatible servers.
+  Before, a stalled request waited a full read timeout per attempt (up to 40 minutes with four tries); now a stream that sends
+  nothing for `idle_timeout` seconds is retried, while a long reply that keeps arriving is allowed up to `timeout`.
+- **Lesson `fix:` rules** (`- regex => replacement`, next to `reject:`): a purely mechanical mistake (a method that does not exist, one right
+  spelling) is corrected in the reply before it is checked, and the log says how many were corrected. Comment lines are left alone.
+- **Retries see everything**: every compiler error of the failed check as one line each, the real API of any type the compiler
+  complained about (found in the lessons, e.g. a generated `lessons/api-<crate>.md`), all lesson violations (not only six), and a
+  10,000-character failure tail. Lesson budget is 14,000 characters and the most specific lessons come first.
+
 ## 0.13.0 — 2026-11-25
 
 - **`spec_parallel`** (project setting, default false): spec jobs no longer wait for the specs of the files they depend on, so

@@ -152,6 +152,61 @@ def post_json(url, headers, body, timeout, backoff, cancel=None):
     return data
 
 
+def post_stream(url, headers, payload, idle, total, backoff, cancel=None):
+    """Streaming POST for /chat/completions servers. Returns the same dict shape as a non-streaming reply, plus `_secs`.
+
+    A stalled connection is noticed after `idle` seconds without a byte (instead of one long read timeout per attempt),
+    and a reply that keeps arriving is still stopped after `total` seconds. Retries like post_json."""
+    body = json.dumps({**payload, "stream": True, "stream_options": {"include_usage": True}}).encode()
+    for attempt in range(4):
+        if cancel is not None and cancel.is_set():
+            raise ProviderError("Cancelled")
+        t0 = time.time()
+        text, finish, usage = [], None, {}
+        try:
+            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=idle) as r:
+                for raw in r:
+                    if cancel is not None and cancel.is_set():
+                        raise ProviderError("Cancelled")
+                    if time.time() - t0 > total:
+                        raise TimeoutError("total time limit")
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    chunk = line[5:].strip()
+                    if chunk == "[DONE]":
+                        break
+                    try:
+                        ev = json.loads(chunk)
+                    except ValueError:
+                        continue
+                    if ev.get("usage"):
+                        usage = ev["usage"]
+                    for ch in ev.get("choices") or []:
+                        d = ch.get("delta") or {}
+                        if d.get("content"):
+                            text.append(d["content"])
+                        if ch.get("finish_reason"):
+                            finish = ch["finish_reason"]
+            if finish is None and not text:
+                raise OSError("stream ended with nothing")
+            return {"choices": [{"message": {"content": "".join(text)}, "finish_reason": finish}], "usage": usage,
+                    "_secs": time.time() - t0}
+        except urllib.error.HTTPError as e:
+            msg = e.read(500).decode("utf-8", "replace")
+            if e.code in RETRY_CODES and attempt < 3:
+                time.sleep(backoff * 2 ** attempt); continue
+            raise ProviderError(f"Provider returned HTTP {e.code}: {msg}") from None
+        except ProviderError:
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            if attempt < 3:
+                time.sleep(backoff * 2 ** attempt); continue
+            raise ProviderError("Could not get a valid provider response: " + str(getattr(e, "reason", e))) from None
+    return {}
+
+
 class _ApiProvider:
     def __init__(self, key, model, price_in, price_out, budget, url, timeout, backoff, tag, trusted=False, max_calls=None):
         check_url(url, trusted)
@@ -217,17 +272,22 @@ class OpenAICompatProvider(_ApiProvider):
     name = "openai-compatible"
 
     def __init__(self, key, model, price_in, price_out, budget, base_url, timeout=300, backoff=2.0, tag="default",
-                 trusted=False, max_calls=None, extra_body=None):
+                 trusted=False, max_calls=None, extra_body=None, stream=False, idle=90):
         super().__init__(key, model, price_in, price_out, budget, base_url.rstrip("/") + "/chat/completions",
                          timeout, backoff, tag, trusted, max_calls)
         self.extra_body = dict(extra_body or {})
+        self.stream, self.idle = bool(stream), float(idle)
 
     def complete(self, system, prompt, cancel=None, max_tokens=16000, **_):
-        body = json.dumps({**self.extra_body, "model": self.model, "max_tokens": max_tokens,
-                           "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}).encode()
+        payload = {**self.extra_body, "model": self.model, "max_tokens": max_tokens,
+                   "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
         headers = {"authorization": "Bearer " + self._key, "content-type": "application/json"}
-        data, est, rid = self._call(system, prompt, max_tokens,
-                                    lambda: post_json(self.url, headers, body, self.timeout, self.backoff, cancel))
+        if self.stream:   # streaming: a stalled call fails after `idle` seconds, not after four full timeouts
+            call = lambda: post_stream(self.url, headers, payload, self.idle, self.timeout, self.backoff, cancel)
+        else:
+            body = json.dumps(payload).encode()
+            call = lambda: post_json(self.url, headers, body, self.timeout, self.backoff, cancel)
+        data, est, rid = self._call(system, prompt, max_tokens, call)
         usage = data.get("usage") or {}
         tin, tout = int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0))
         self._settle(est, rid, tin, tout)
