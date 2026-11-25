@@ -14,6 +14,8 @@ old fixed 16,000 cut replies off).
   (`HTTPS_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, ...), which a cloud sandbox needs. The `qwen` preset's flags
   are UNVERIFIED.
 - **`max_context_chars` per profile** (10,000 to 4,000,000; default 60,000): the input limit for models with large windows.
+- **`agent sync`**: the headless CLI had no way to bring a batch up to date after a commit to main, so `accept` could not
+  finish. It rebases the batch onto main; run `checkpoint` again before `accept`.
 - 6 new tests.
 
 

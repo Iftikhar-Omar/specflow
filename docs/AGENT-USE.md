@@ -72,7 +72,7 @@ Then run `python3 specflow.py init --repo PROJECT` once. It adds `.factory/` to 
 3. Run `agent enqueue tests` and run again. Each new test must fail for the right reason before it counts.
 4. The lead reviews the specs and tests in `.factory/integration`, then runs `agent approve`. Approval is tied to their exact content.
 5. Run `agent enqueue code` and run again. Each file must pass its check in its own worktree.
-6. Run `agent checkpoint`, then `agent accept`. Merging failing code needs `--waive-reason "<why>"`, which is recorded.
+6. Run `agent checkpoint`, then `agent accept`. If `accept` says main moved (you committed during the batch), run `agent sync`, then `agent checkpoint` again, then `accept`. Merging failing code needs `--waive-reason "<why>"`, which is recorded.
 7. Use `agent status` at any time. `needs_human` lists jobs that stopped, each with the end of its log.
 
 Workflow 3 (`agent enqueue adopt`, `agent headers`) brings existing files under SpecFlow. Run `python3 specflow.py scan --repo PROJECT` first to see the cost.
