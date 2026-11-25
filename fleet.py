@@ -738,6 +738,8 @@ class Fleet:
         except (ValueError, RuntimeError) as e:
             ok, log = False, f"Reply rejected: {e}"
         attempt_log = (self.job(j["id"])["log"] + f"\n[attempt {j['attempts']}] {log}")[-20000:]
+        if not ok and j["kind"] in ("code", "test") and self.last_try.get(j["id"]):
+            self._keep_attempt(j["id"], self.last_try[j["id"]])
         if ok and j["kind"] == "code":
             flags = perfscan.scan(out_rel, content)
             eff = self.meta("efficiency") or {}
@@ -752,6 +754,21 @@ class Fleet:
         else:
             self._set(j["id"], log=attempt_log, status="CHECKING")
         return ok, attempt_log
+
+    def _keep_attempt(self, jid, content):
+        """The last failed attempt is kept on disk, so a person can fix the few wrong lines instead of rewriting the file."""
+        try:
+            d = self.state_dir / "attempts"
+            d.mkdir(exist_ok=True)
+            compat.write_source(d / (re.sub(r"[^A-Za-z0-9._-]+", "_", jid) + ".txt"), content)
+        except OSError:
+            pass
+
+    def last_attempt(self, jid):
+        p = self.state_dir / "attempts" / (re.sub(r"[^A-Za-z0-9._-]+", "_", jid) + ".txt")
+        if not p.exists():
+            raise ValueError("No failed attempt is kept for this job")
+        return compat.read_text(p)
 
     def _fail(self, jid, log):
         j = self.job(jid)

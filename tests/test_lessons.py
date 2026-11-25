@@ -131,6 +131,7 @@ class FleetLessonTests(unittest.TestCase):
         j = f.job("code:core/util.py")
         self.assertEqual(j["status"], "NEEDS_HUMAN")
         self.assertIn("known mistake from lessons/", j["log"]); self.assertIn("Do not import sneaky", j["log"])
+        self.assertIn("import sneaky_import", f.last_attempt("code:core/util.py"))          # the failed attempt is kept
         spec_prompts = [p for p in self.prov.calls if p.startswith("TASK: Write the complete")]
         self.assertFalse(any("Keep functions pure" in p for p in spec_prompts))      # a code lesson never reaches spec jobs
 

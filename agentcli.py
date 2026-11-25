@@ -56,6 +56,7 @@ def main(argv=None) -> int:
         sub.add_parser(n)
     sub.add_parser("plan-apply").add_argument("file", type=Path)
     sub.add_parser("lessons").add_argument("job")
+    sub.add_parser("attempt").add_argument("job")
     r = sub.add_parser("spec"); r.add_argument("path"); r.add_argument("file")
     sub.add_parser("enqueue").add_argument("phase", choices=("specs", "tests", "code", "adopt"))
     sub.add_parser("prompt").add_argument("job")
@@ -109,6 +110,8 @@ def main(argv=None) -> int:
         elif a.cmd == "spec":   # a spec written by the lead: checked, committed, spec job done
             text = sys.stdin.read() if a.file == "-" else compat.read_text(a.file)
             out = c.fleet.accept_lead_spec(a.path, text)
+        elif a.cmd == "attempt":   # print the last failed attempt of a job (fix a few lines, then prompt + reply)
+            print(c.fleet.last_attempt(a.job)); return 0
         elif a.cmd == "lessons":   # which lessons would this job receive?
             names, text = c.fleet.lessons_for(a.job)
             out = {"job": a.job, "lessons": names, "characters": len(text)}
