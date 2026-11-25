@@ -188,6 +188,15 @@ class FleetLessonTests(unittest.TestCase):
         self.assertEqual(sum(p.startswith("TASK: Write the complete") for p in self.prov.calls), 1)
         self.assertEqual(f.job("spec:app/service.py")["status"], "INTEGRATED")
 
+    def test_spec_parallel_removes_the_wait_between_specs(self):
+        (self.root / "specflow.project.json").write_text(json.dumps({"spec_parallel": True}))
+        self.commit()
+        f = self.fleet(responder())
+        f.enqueue("specs")
+        deps = [json.loads(f.job(f"spec:{x['path']}")["deps"]) for x in f.plan()["files"] if not x["existing"]]
+        self.assertTrue(deps and all(d == [] for d in deps))
+        self.assertTrue(any(x["depends_on"] for x in f.plan()["files"]))   # the plan itself still has the dependency
+
 
 if __name__ == "__main__":
     unittest.main()
