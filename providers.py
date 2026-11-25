@@ -126,6 +126,10 @@ def check_url(url, trusted=False):
                             "to the profile (or list it in SPECFLOW_TRUSTED_HOSTS); your API key would be sent there.")
 
 
+CUT_OFF_MESSAGE = ("Reply was cut off (too long). A reasoning model spends part of max_tokens on its thinking: raise "
+                   "\"max_tokens\" on this profile in specflow.models.json (e.g. 32000), or split the task into smaller pieces.")
+
+
 def post_json(url, headers, body, timeout, backoff, cancel=None):
     """POST with retries on transient errors. Errors never include the request headers (keys)."""
     data = None
@@ -187,11 +191,12 @@ class AnthropicProvider(_ApiProvider):
     name = "anthropic"
 
     def __init__(self, key, model, price_in, price_out, budget, url="https://api.anthropic.com/v1/messages",
-                 timeout=300, backoff=2.0, tag="default", trusted=False, max_calls=None):
+                 timeout=300, backoff=2.0, tag="default", trusted=False, max_calls=None, extra_body=None):
         super().__init__(key, model, price_in, price_out, budget, url, timeout, backoff, tag, trusted, max_calls)
+        self.extra_body = dict(extra_body or {})
 
     def complete(self, system, prompt, cancel=None, max_tokens=16000, **_):
-        body = json.dumps({"model": self.model, "max_tokens": max_tokens, "system": system,
+        body = json.dumps({**self.extra_body, "model": self.model, "max_tokens": max_tokens, "system": system,
                            "messages": [{"role": "user", "content": prompt}]}).encode()
         headers = {"x-api-key": self._key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
         data, est, rid = self._call(system, prompt, max_tokens,
@@ -201,7 +206,7 @@ class AnthropicProvider(_ApiProvider):
         self._settle(est, rid, tin, tout)
         text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
         if data.get("stop_reason") == "max_tokens":
-            raise ProviderError("Reply was cut off (too long). Split the task into smaller pieces.")
+            raise ProviderError(CUT_OFF_MESSAGE)
         if not text.strip():
             raise ProviderError("Provider returned no text")
         return {"text": text, "input_tokens": tin, "output_tokens": tout}
@@ -212,12 +217,13 @@ class OpenAICompatProvider(_ApiProvider):
     name = "openai-compatible"
 
     def __init__(self, key, model, price_in, price_out, budget, base_url, timeout=300, backoff=2.0, tag="default",
-                 trusted=False, max_calls=None):
+                 trusted=False, max_calls=None, extra_body=None):
         super().__init__(key, model, price_in, price_out, budget, base_url.rstrip("/") + "/chat/completions",
                          timeout, backoff, tag, trusted, max_calls)
+        self.extra_body = dict(extra_body or {})
 
     def complete(self, system, prompt, cancel=None, max_tokens=16000, **_):
-        body = json.dumps({"model": self.model, "max_tokens": max_tokens,
+        body = json.dumps({**self.extra_body, "model": self.model, "max_tokens": max_tokens,
                            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}).encode()
         headers = {"authorization": "Bearer " + self._key, "content-type": "application/json"}
         data, est, rid = self._call(system, prompt, max_tokens,
@@ -231,7 +237,7 @@ class OpenAICompatProvider(_ApiProvider):
         except (KeyError, IndexError, TypeError, AttributeError):
             raise ProviderError("Provider reply had an unexpected shape") from None
         if choice.get("finish_reason") == "length":
-            raise ProviderError("Reply was cut off (too long). Split the task into smaller pieces.")
+            raise ProviderError(CUT_OFF_MESSAGE)
         if not text.strip():
             raise ProviderError("Provider returned no text")
         return {"text": text, "input_tokens": tin, "output_tokens": tout}

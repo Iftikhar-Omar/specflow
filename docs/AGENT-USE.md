@@ -51,6 +51,11 @@ fails every code job while other new tests are still waiting for their code.
  "roles": {"plan": "qwen", "spec": "qwen", "test": "qwen", "code": "qwen", "debug": "qwen"}}
 ```
 
+- Optional per profile: `max_tokens` (raise it for reasoning models, e.g. 32000), `timeout` (seconds), and for API
+  profiles `extra_body` (extra JSON fields sent with each request, for example a provider's thinking switch).
+- A `cli` profile runs an agent such as `claude -p` in an empty scratch folder. Point it at another provider with
+  `env`, for example `{"ANTHROPIC_BASE_URL": "...", "ANTHROPIC_AUTH_TOKEN": "dummy", "ANTHROPIC_MODEL": "..."}`. A CLI
+  adds start-up time and a large built-in prompt to every job, so prefer an API profile for single-file jobs.
 - `free: true` is for plan or subscription quota: no prices are needed, and `max_calls` caps a run.
 - Keys go only to known model hosts unless a profile says `"trusted_host": true`.
 - In a cloud session whose network proxy injects the credential, set the key variable to any dummy value; the proxy replaces it.
