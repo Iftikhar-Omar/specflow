@@ -130,6 +130,7 @@ General rules (all architectures):
 - A file may depend only on files in its own module or in modules listed in its module's depends_on (no cycles).
   This is what lets any subset of modules ship as a sister product.
 - One source file per entry. Every source file gets exactly one test file and one check from: {", ".join(checks)}, or "none" for files that cannot be unit-tested (templates, styles, config, CI workflow files).
+- Files that change together as one unit may declare an optional "group" (lowercase slug, 2-8 files, same module, all new): grouped files are written together as one job per phase (spec, test, code) and integrated as one commit, with a shared preimage packet — one stale file rejects the whole group. Only group files that genuinely change as one unit.
 - Keep files small and single-purpose (target under 300 lines) so one agent can write each in one pass.
 - Stack: {stack["backend"]} · data: {stack["database"]} · frontend: {stack["frontend"]}. Pin exact versions of every tool and library in the manifests; use the latest stable releases.
 - Include build manifests and config files as files with check "none".
@@ -148,6 +149,36 @@ Founder decisions (question id -> chosen option):
 def spec_path(file_path: str, root=None) -> str:
     """Where a file's 1:1 spec lives. The folder comes from compat.spec_dir (one source of truth, F-15)."""
     return f"{compat.spec_dir(root)}/{file_path}.spec.md"
+
+
+# Multi-file job groups (Fleet, P1): a group is a declared set of files that change as one
+# unit. Each member keeps its own 1:1 spec and test; the group only changes how jobs run:
+# one job per phase (spec, test, code) writes all members together and integrates them as
+# one commit. One-file-per-job stays the default; a group is opt-in, declared in the plan.
+GROUP_SLUG = re.compile(r"[a-z][a-z0-9-]{1,40}")
+MAX_GROUP_FILES = 8
+
+
+def group_of(f: dict) -> str | None:
+    return f.get("group") or None
+
+
+def group_files(plan: dict, group: str) -> list[dict]:
+    return [f for f in plan.get("files", []) if f.get("group") == group]
+
+
+def group_job_id(kind: str, group: str) -> str:
+    return f"group:{kind}:{group}"
+
+
+def file_job_id(kind: str, path: str, plan: dict | None = None) -> str:
+    """The job id that writes `path` in phase `kind`: the group job if the file is grouped,
+    otherwise the usual per-file job id."""
+    if plan:
+        for f in plan.get("files", []):
+            if f["path"] == path and f.get("group"):
+                return group_job_id(kind, f["group"])
+    return f"{kind}:{path}"
 
 
 def parse_json_reply(text):
@@ -303,6 +334,32 @@ def validate(plan: dict, root: Path) -> dict:
             elif f.get("module") in mid and fmap[d].get("module") not in allowed(f["module"]):
                 errs.append(f"{p} (module {f['module']}) may not use {d} (module {fmap[d]['module']}): "
                             f"add the module dependency or move the file")
+    # Multi-file job groups: a declared, coherent file set that is written together.
+    # Same module only (versions and acceptance are per module), 2-8 files, all new, and
+    # distinct spec/test paths so one job never writes the same file twice.
+    groups: dict[str, list[dict]] = {}
+    for f in fmap.values():
+        g = f.get("group")
+        if g is None:
+            continue
+        if not isinstance(g, str) or not GROUP_SLUG.fullmatch(g):
+            errs.append(f"{f['path']}: group must be a lowercase slug (letters, digits, dashes): {g!r}")
+            continue
+        groups.setdefault(g, []).append(f)
+    for g, members in groups.items():
+        if len(members) < 2:
+            errs.append(f"Group {g!r} needs at least 2 files (one file needs no group)")
+        if len(members) > MAX_GROUP_FILES:
+            errs.append(f"Group {g!r} has {len(members)} files; at most {MAX_GROUP_FILES} may change together")
+        if len({m["module"] for m in members}) > 1:
+            errs.append(f"Group {g!r} spans modules {[m['module'] for m in members]}; a group must live in one module")
+        if any(m.get("existing") for m in members):
+            errs.append(f"Group {g!r} contains an existing file; groups are for new files only")
+        if len({m["spec"] for m in members}) != len(members):
+            errs.append(f"Group {g!r}: members must have distinct spec files")
+        tests = [m.get("test") for m in members if m.get("test")]
+        if len(tests) != len(set(tests)):
+            errs.append(f"Group {g!r}: members must have distinct test files")
     c = _cycle({p: [d for d in f["depends_on"] if d in fmap] for p, f in fmap.items()})
     if c:
         errs.append("File dependency cycle: " + " -> ".join(c))

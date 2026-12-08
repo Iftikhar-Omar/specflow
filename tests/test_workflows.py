@@ -274,6 +274,163 @@ class FleetTests(unittest.TestCase):
         self.assertFalse(any("TARGET FILE: core/util.py" in p for p in self.prov.calls))
 
 
+# ---------- multi-file job groups ----------
+GROUP_PLAN = {
+    "project": {"name": "pay", "summary": "pay rates", "stack": {"backend": "rust", "database": "turso", "frontend": "htmx+js"}},
+    "modules": [{"id": "pay", "title": "Pay", "summary": "pay rates", "path": "pay", "depends_on": []}],
+    "files": [{"path": "pay/rates.py", "module": "pay", "purpose": "rate table", "test": "tests/test_rates.py",
+               "check": "python-test", "group": "rates-change"},
+              {"path": "pay/summary.py", "module": "pay", "purpose": "totals from rates", "test": "tests/test_summary.py",
+               "check": "python-test", "group": "rates-change", "depends_on": ["pay/rates.py"]},
+              {"path": "pay/rates.json", "module": "pay", "purpose": "rate table as data", "check": "none",
+               "group": "rates-change"}],
+    "products": [{"id": "full", "modules": ["pay"]}],
+    "adrs": [],
+}
+GROUP_SOURCES = {
+    "pay/rates.py": "RATES = {\"standard\": 100, \"overtime\": 150}\n\ndef rate(kind):\n    return RATES[kind]\n",
+    "pay/summary.py": "from pay.rates import rate\n\ndef total(kind, n):\n    return rate(kind) * n\n",
+    "pay/rates.json": "{\"standard\": 100, \"overtime\": 150}\n",
+}
+GROUP_TESTS = {
+    "tests/test_rates.py": ("import json, unittest\nfrom pay.rates import rate, RATES\n"
+                            "class T(unittest.TestCase):\n"
+                            "    def test_rate(self):\n        self.assertEqual(rate(\"standard\"), 100)\n"
+                            "    def test_data_matches(self):\n"
+                            "        self.assertEqual(json.load(open(\"pay/rates.json\")), RATES)\n"),
+    "tests/test_summary.py": ("import unittest\nfrom pay.summary import total\nclass T(unittest.TestCase):\n"
+                              "    def test_total(self):\n        self.assertEqual(total(\"standard\", 3), 300)\n"),
+}
+
+
+def group_responder(prompt, n):
+    """Fake AI for group jobs: one === FILE: === block per output file in the prompt's
+    OUTPUT FILES list. Falls back to the single-file responder for other prompts."""
+    m = re.search(r"OUTPUT FILES \(one === FILE: === block each, in this order\):\n((?:- .+\n)+)", prompt)
+    if not m:
+        return responder()(prompt, n)
+    outs = [ln[2:].strip() for ln in m.group(1).strip().splitlines()]
+    blocks = []
+    for out in outs:
+        if out.endswith(".spec.md"):
+            target = out[len("Docs/specs/"):-len(".spec.md")]
+            body = f"# Spec: `{target}`\n" + SPEC_BODY
+        elif out in GROUP_TESTS:
+            body = GROUP_TESTS[out]
+        else:
+            body = GROUP_SOURCES.get(out, "")
+        blocks.append(f"=== FILE: {out} ===\n```\n{body}```\n=== END ===")
+    return "Sure.\n" + "\n".join(blocks) + "\n"
+
+
+class GroupTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = make_repo(self.tmp.name)
+        planlib.materialize(self.root, json.loads(json.dumps(GROUP_PLAN)))
+        git(self.root, "add", "-A"); git(self.root, "commit", "-m", "plan")
+
+    def tearDown(self):
+        if hasattr(self, "f"):
+            self.f.close()
+        self.tmp.cleanup()
+
+    def fl(self, resp, **kw):
+        self.prov = providers.FakeProvider(resp)
+        self.f = fleet.Fleet(self.root, provider=self.prov, llm_workers=4, **kw)
+        return self.f
+
+    def run_phase(self, phase):
+        self.f.enqueue(phase); self.f.start(); self.f.thread.join(60)
+        self.assertFalse(self.f.thread.is_alive())
+
+    def status(self):
+        return {j["id"]: j["status"] for j in self.f.snapshot()["jobs"]}
+
+    def test_group_happy_path_integrates_as_one_commit(self):
+        f = self.fl(group_responder)
+        self.run_phase("specs")
+        st = self.status()
+        self.assertEqual(st, {"group:spec:rates-change": "INTEGRATED"})
+        self.run_phase("tests")
+        st = self.status()
+        self.assertIn("group:test:rates-change", st)
+        self.assertEqual(st["group:test:rates-change"], "INTEGRATED")
+        f.approve(True)
+        self.run_phase("code")
+        st = self.status()
+        self.assertEqual(st["group:code:rates-change"], "INTEGRATED", f.job("group:code:rates-change")["log"])
+        self.assertIn("Whole-project check python-test passed.", f.job("group:code:rates-change")["log"])
+        # One commit for the whole group, not one per file.
+        head_msg = f._git("log", "-1", "--format=%s", cwd=f.integ).strip()
+        self.assertEqual(head_msg, "SpecFlow group code: rates-change (3 files)")
+        self.assertIn("return RATES[kind]", (f.integ / "pay/rates.py").read_text())
+        self.assertIn("def total", (f.integ / "pay/summary.py").read_text())
+        self.assertEqual(json.loads((f.integ / "pay/rates.json").read_text()), {"standard": 100, "overtime": 150})
+        self.assertIn("- [x] code: `pay/rates.py`", (f.integ / "STEPS.md").read_text())
+        self.assertIn("- [x] code: `pay/summary.py`", (f.integ / "STEPS.md").read_text())
+        self.assertIn("- [x] code: `pay/rates.json`", (f.integ / "STEPS.md").read_text())
+        r = f.accept_batch()
+        self.assertEqual(r["versions"], {"pay": 1})
+        self.assertIn("def total", (self.root / "pay/summary.py").read_text())
+
+    def test_stale_preimage_on_one_file_rejects_the_whole_group(self):
+        f = self.fl(group_responder)
+        self.run_phase("specs"); self.run_phase("tests"); f.approve(True)
+        f.enqueue("code")
+        jid = "group:code:rates-change"
+        prompt = f.manual_prompt(jid)   # records the preimage packet
+        self.assertIn("OUTPUT FILES", prompt)
+        # Someone else changes one member file on the integration branch meanwhile.
+        (f.integ / "pay").mkdir(parents=True, exist_ok=True)
+        (f.integ / "pay/rates.py").write_text("RATES = {\"standard\": 999}\n\ndef rate(kind):\n    return RATES[kind]\n")
+        f._commit("outside change to rates.py", ["pay/rates.py"])
+        r = f.manual_reply(jid, group_responder(prompt, 1))
+        self.assertFalse(r["ok"])
+        self.assertIn("Stale preimage", r["log"])
+        self.assertIn("pay/rates.py", r["log"])
+        self.assertEqual(f.job(jid)["status"], "QUEUED")
+        # Nothing from the group was integrated: the other members are still absent,
+        # and rates.py still holds the outside change, not the reply's content.
+        self.assertFalse((f.integ / "pay/summary.py").exists())
+        self.assertIn("999", (f.integ / "pay/rates.py").read_text())
+
+    def test_group_validation_rejects_bad_groups(self):
+        bad = json.loads(json.dumps(GROUP_PLAN))
+        bad["modules"].append({"id": "other", "title": "Other", "summary": "o", "path": "other", "depends_on": []})
+        bad["files"][1]["module"] = "other"
+        with self.assertRaises(ValueError) as cm:
+            planlib.validate(bad, self.root)
+        self.assertIn("spans modules", str(cm.exception))
+        bad = json.loads(json.dumps(GROUP_PLAN))
+        bad["files"] = bad["files"][:1]
+        with self.assertRaises(ValueError) as cm:
+            planlib.validate(bad, self.root)
+        self.assertIn("at least 2 files", str(cm.exception))
+        bad = json.loads(json.dumps(GROUP_PLAN))
+        bad["files"][1]["test"] = "tests/test_rates.py"
+        with self.assertRaises(ValueError) as cm:
+            planlib.validate(bad, self.root)
+        self.assertIn("distinct test files", str(cm.exception))
+        bad = json.loads(json.dumps(GROUP_PLAN))
+        bad["files"][2]["existing"] = True
+        with self.assertRaises(ValueError) as cm:
+            planlib.validate(bad, self.root)
+        self.assertIn("existing file", str(cm.exception))
+
+    def test_extract_files_rejects_incomplete_groups(self):
+        good = ("=== FILE: a.py ===\n```\nx = 1\n```\n=== END ===\n"
+                "=== FILE: b.py ===\n```\ny = 2\n```\n=== END ===\n")
+        self.assertEqual(fleet.extract_files(good, ["a.py", "b.py"]), {"a.py": "x = 1\n", "b.py": "y = 2\n"})
+        for bad, paths in [
+            ("=== FILE: a.py ===\n```\nx\n```\n=== END ===\n", ["a.py", "b.py"]),
+            ("=== FILE: a.py ===\n```\nx\n```\n=== END ===\n=== FILE: c.py ===\n```\ny\n```\n=== END ===\n", ["a.py", "b.py"]),
+            ("=== FILE: a.py ===\n```\nx\n```\n", ["a.py"]),
+        ]:
+            with self.assertRaises(ValueError):
+                fleet.extract_files(bad, paths)
+
+
 class AdoptTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

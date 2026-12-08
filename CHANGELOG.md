@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Multi-file job groups (Fleet)**: a plan file may declare an optional `"group"` (lowercase slug, 2–8 files, same module, all new). Grouped files get one job per phase (spec, test, code) instead of a job per file, each member keeping its own 1:1 spec and test. A group job carries a shared preimage packet (base commit + SHA-256 per output file); if any member changed on the integration branch since the packet was made, the whole group is rejected and nothing is integrated. The group is checked as a unit in one worktree (per-file checks, then the whole-project suite unless other tests are ahead of their code) and integrated as one commit. One-file-per-job stays the default. Groups are same-module only and the arbiter does not apply to group jobs.
+
 ## 0.14.0 — 2026-11-25
 
 - **Streaming model calls** (profile setting `"stream": true`, `"idle_timeout"` seconds, default 90) for OpenAI-compatible servers.

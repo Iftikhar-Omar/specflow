@@ -28,12 +28,16 @@ Labels: **tested** = automated test in this repo · **simulated** = tested with 
 | Spending | Each API call reserves its worst-case estimate before it is sent, so parallel calls cannot overspend the remaining budget. Missing usage is billed at the estimate; calls interrupted by a crash count as spent. | This is a local, estimate-based control, not provider billing. Set provider-side limits too. CLI subscriptions are tracked by calls only. |
 | Module versions | Every accepted module change gets a version; readable copies are saved and their status shown per version. Restore puts a module back exactly (restores files, removes files added later) as a batch change that must pass checks. | Restoring a module whose contracts other modules now depend on can fail checks; that is reported, not auto-fixed. |
 | Test gate | New tests must fail for the right reason: a missing target or failing assertions. Syntax errors, timeouts, cancellations, missing tools and unclear errors are rejected. | Patterns are heuristic for Rust and JS output. |
-| Replies | Exactly one file per reply; second files, missing END markers, unclosed or extra code blocks are rejected. | — |
+| Replies | Exactly one file per reply; second files, missing END markers, unclosed or extra code blocks are rejected. A Fleet job group replies with exactly one block per group file; a missing, extra, duplicated or incomplete block rejects the whole group. | — |
+| Multi-file job groups | A plan file may declare an optional `group` (lowercase slug, 2–8 files, same module, all new). Grouped files get one job per phase (spec, test, code) instead of a job per file. Each member keeps its own 1:1 spec and test. A group job carries a shared preimage packet (base commit + SHA-256 per output file); if any member file changed on the integration branch since the packet was made, the whole group is rejected and nothing is integrated. The group is checked as a unit in one worktree (per-file checks, then the whole-project suite unless other tests are ahead of their code, F-39) and integrated as one commit. One-file-per-job stays the default; groups are opt-in. The Desk/Fleet disagreement is resolved: Desk allows up to 40 write paths in one task; Fleet now allows an explicit, bounded group of up to 8 files. | tested |
+| Group limits | Groups are same-module only, and the arbiter is not applied to group jobs (a group failure goes to a person after the circuit breaker). Cross-module groups and group arbitration are open questions. | — |
 | Context | If a job's required inputs do not fit, nothing is sent and the job asks you to split the file. | — |
 | Memory | Checks wait when there is not enough free memory for even one; the cockpit shows this and offers "Run anyway". Check output is streamed to disk and bounded. | Not yet measured on real Rust builds or your hardware. |
 
 ## Deliberately not built yet
 
-- Multi-file tasks (e.g. a coordinated interface change across source, spec and test): today one task writes one file. Proposed next.
 - Real runs: Rust/Turso project end to end, a strictly budgeted paid-provider trial, browser click-through, macOS/Windows.
 - Automatic recovery of every interrupted state; interrupted work is preserved and shown instead.
+- Cross-module job groups and arbiter support for group jobs (see "Group limits" above).
+
+> Note: multi-file tasks used to be listed here. They are now built as opt-in job groups (see "Multi-file job groups" above): one spec, one test and one code job per declared group, integrated as one commit. The version banners in this file (0.10) still lag the code; fixing that is a separate docs task.
