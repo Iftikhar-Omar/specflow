@@ -114,6 +114,42 @@ def extract_file(text: str, path: str) -> str:
     return body if body.endswith("\n") else body + "\n"
 
 
+def extract_files(text: str, paths: list[str]) -> dict[str, str]:
+    """Pull exactly the expected files out of a model reply, one === FILE: === block each.
+    A missing, extra, duplicated or incomplete block rejects the WHOLE reply — nothing is
+    salvaged, exactly as extract_file does for a single file. Returns {path: content}."""
+    expected = list(paths)
+    if len(set(expected)) != len(expected):
+        raise ValueError("Duplicate output paths in the group")
+    blocks = re.findall(r"^===\s*FILE:\s*(.+?)\s*===[ \t]*\n(.*?)(?=^===\s*FILE:\s*|\Z)",
+                        text, re.M | re.S)
+    found = [h.strip().strip("`") for h, _ in blocks]
+    if len(found) != len(set(found)):
+        raise ValueError("Reply contains a duplicated file block")
+    if sorted(found) != sorted(expected):
+        missing = sorted(set(expected) - set(found))
+        extra = sorted(set(found) - set(expected))
+        raise ValueError("Reply must contain exactly one block per group file"
+                         + (f"; missing: {', '.join(missing)}" if missing else "")
+                         + (f"; unexpected: {', '.join(extra)}" if extra else ""))
+    out: dict[str, str] = {}
+    for path in expected:
+        # Isolate this file's block (header + body + END) and reuse the single-file parser,
+        # so fence handling, END-marker and trailing-code checks are identical.
+        m = re.search(r"^===\s*FILE:\s*" + re.escape(path) + r"\s*===[ \t]*\n(.*?)\n===\s*END\s*===[ \t]*$",
+                      text, re.M | re.S)
+        if not m:
+            raise ValueError(f"File block for {path} is incomplete (no === END === line); resend the whole group")
+        after = text[m.end():]
+        if re.search(r"^===\s*FILE:\s*", after, re.M):
+            # Another file block follows: trailing text after it is checked when that block is parsed.
+            pass
+        elif FENCE_LINE.search(after) or "===" in after:
+            raise ValueError(f"Unexpected code after the {path} block; send exactly the group files")
+        out[path] = extract_file(m.group(0), path)
+    return out
+
+
 class ContextTooLarge(ValueError):
     pass
 
@@ -292,28 +328,64 @@ class Fleet:
         with self.db() as c:
             done = {r["id"]: r["status"] for r in c.execute("SELECT id,status FROM jobs")}
         def all_done(kind, cond=lambda f: True):
-            return all(done.get(f"{kind}:{f['path']}") == "INTEGRATED" for f in files.values() if cond(f))
+            return all(done.get(planlib.file_job_id(kind, f["path"], p)) == "INTEGRATED"
+                       for f in files.values() if cond(f))
+        # new entries are (kind, job id, path, module, deps). Grouped files get one job
+        # per phase for the whole group instead of a job per file; intra-group dependencies
+        # are satisfied by the group job itself, so they never block it.
+        groups = {}
+        for f in files.values():
+            if f.get("group") and not f["existing"]:
+                groups.setdefault(f["group"], []).append(f)
+        grouped = {f["path"] for ms in groups.values() for f in ms}
+
+        def group_deps(kind, members, external_kind):
+            deps = []
+            for f in members:
+                for d in f["depends_on"]:
+                    if d in {m["path"] for m in members} or files[d]["existing"]:
+                        continue
+                    jid = planlib.file_job_id(external_kind, d, p)
+                    if jid not in deps:
+                        deps.append(jid)
+            return deps
+
         new = []
         if phase == "specs":
+            for g, members in groups.items():
+                # spec_parallel: every spec job may start at once; the dependency's interface is then whatever its
+                # spec already holds (the plan's purposes carry the contract), instead of waiting for it (F-speed).
+                deps = [] if compat.project_settings(self.root).get("spec_parallel") else group_deps("spec", members, "spec")
+                new.append(("spec", planlib.group_job_id("spec", g), g, members[0]["module"], deps))
             for f in files.values():
-                if not f["existing"]:
-                    # spec_parallel: every spec job may start at once; the dependency's interface is then whatever its
-                    # spec already holds (the plan's purposes carry the contract), instead of waiting for it (F-speed).
-                    new.append(("spec", f, [] if compat.project_settings(self.root).get("spec_parallel")
+                if not f["existing"] and f["path"] not in grouped:
+                    new.append(("spec", f"spec:{f['path']}", f["path"], f["module"],
+                                [] if compat.project_settings(self.root).get("spec_parallel")
                                 else [f"spec:{d}" for d in f["depends_on"]]))
         elif phase == "tests":
             if not all_done("spec", lambda f: not f["existing"]):
                 raise ValueError("Write and integrate all specs before tests (specs come first)")
+            for g, members in groups.items():
+                if any(f["check"] != "none" for f in members):
+                    new.append(("test", planlib.group_job_id("test", g), g, members[0]["module"],
+                                [planlib.group_job_id("spec", g)]))
             for f in files.values():
-                if not f["existing"] and f["check"] != "none":
-                    new.append(("test", f, [f"spec:{f['path']}"]))
+                if not f["existing"] and f["check"] != "none" and f["path"] not in grouped:
+                    new.append(("test", f"test:{f['path']}", f["path"], f["module"], [f"spec:{f['path']}"]))
         elif phase == "code":
             if not self.approved():
                 raise ValueError("Review the specs and tests, then press Approve, before coding starts")
+            for g, members in groups.items():
+                deps = [planlib.group_job_id("spec", g)]
+                if any(f["check"] != "none" for f in members):
+                    deps.append(planlib.group_job_id("test", g))
+                new.append(("code", planlib.group_job_id("code", g), g, members[0]["module"],
+                            deps + group_deps("code", members, "code")))
             for f in files.values():
-                if not f["existing"]:
+                if not f["existing"] and f["path"] not in grouped:
                     deps = [f"spec:{f['path']}"] + ([f"test:{f['path']}"] if f["check"] != "none" else [])
-                    new.append(("code", f, deps + [f"code:{d}" for d in f["depends_on"] if not files[d]["existing"]]))
+                    new.append(("code", f"code:{f['path']}", f["path"], f["module"],
+                                deps + [f"code:{d}" for d in f["depends_on"] if not files[d]["existing"]]))
         elif phase == "adopt":
             frozen = compat.immutable_paths(self.integ, [f["path"] for f in files.values() if f["existing"]])
             style = compat.project_settings(self.root)["header_style"]
@@ -322,7 +394,7 @@ class Fleet:
                 if not f["existing"]:
                     continue
                 if codedna.comment_for(f["path"]) and f["path"] not in frozen and style == "codedna":
-                    new.append(("header", f, []))
+                    new.append(("header", f"header:{f['path']}", f["path"], f["module"], []))
                 spec_file = self.integ / f["spec"]
                 if f.get("spec_existing") and spec_file.exists() and not compat.project_settings(self.root)["rewrite_existing_specs"]:
                     # The project's own spec: satisfied as it is, even in another template (F-20).
@@ -332,9 +404,10 @@ class Fleet:
                 else:
                     spec_exists = spec_file.exists() and not planlib.spec_problems(compat.read_text(spec_file))
                 if not spec_exists:
-                    new.append(("describe", f, []))
+                    new.append(("describe", f"describe:{f['path']}", f["path"], f["module"], []))
                 if f["check"] != "none" and f.get("test") and not (self.integ / f["test"]).exists():
-                    new.append(("chartest", f, [f"describe:{f['path']}"] if not spec_exists else []))
+                    new.append(("chartest", f"chartest:{f['path']}", f["path"], f["module"],
+                                [f"describe:{f['path']}"] if not spec_exists else []))
             if kept:
                 with self.integrate_lock:
                     self._append_devlog(f"Adopt kept {len(kept)} existing project spec(s) untouched although they use "
@@ -344,14 +417,13 @@ class Fleet:
             raise ValueError("phase must be specs, tests, code or adopt")
         added = 0
         with self.db() as c:
-            for kind, f, deps in new:
-                jid = f"{kind}:{f['path']}"
+            for kind, jid, path, module, deps in new:
                 st = done.get(jid)
                 if st == "INTEGRATED":
                     continue
                 if st in (None, "NEEDS_HUMAN"):
                     c.execute("INSERT OR REPLACE INTO jobs(id,kind,path,module,deps,status,attempts,created,updated) "
-                              "VALUES(?,?,?,?,?,'QUEUED',0,?,?)", (jid, kind, f["path"], f["module"], json.dumps(deps),
+                              "VALUES(?,?,?,?,?,'QUEUED',0,?,?)", (jid, kind, path, module, json.dumps(deps),
                                                                   time.time(), time.time()))
                     added += 1
         return {"queued": added, "phase": phase}
@@ -462,7 +534,148 @@ class Fleet:
             with self.lock:
                 self.inflight.pop(jid, None)
 
+    # ---------- multi-file job groups ----------
+    def _is_group_job(self, j) -> bool:
+        # _headed is also called with a partial {"path": ...} dict by _arbitrate;
+        # a dict without an id is never a group job.
+        return isinstance(j, dict) and str(j.get("id", "")).startswith("group:")
+
+    def _group_members(self, j):
+        p = self.plan()
+        members = planlib.group_files(p, j["path"])
+        if not members:
+            raise ValueError(f"Group {j['path']!r} has no files in the plan")
+        return members
+
+    def _group_outputs(self, j, members=None) -> list[str]:
+        """Output files a group job writes, in plan order, for its phase."""
+        members = members if members is not None else self._group_members(j)
+        if j["kind"] in ("spec", "describe"):
+            return [f["spec"] for f in members]
+        if j["kind"] in ("test", "chartest"):
+            return [f["test"] for f in members if f.get("test") and f["check"] != "none"]
+        return [f["path"] for f in members]
+
+    def _preimage_packet(self, j, outputs):
+        """Shared preimage packet for a group job: base commit + SHA-256 of each output
+        file's current content on the integration branch (None = new file). Stored in meta
+        so _finish_group can reject the whole group if any file moved since."""
+        # A prompt already issued (WAITING_MANUAL) keeps its packet: manual_reply calls
+        # context() again, and re-recording there would erase a change that happened
+        # between the prompt and the reply — exactly what the preimage check must catch.
+        existing = self.meta(f"preimage:{j['id']}")
+        if isinstance(existing, dict) and existing.get("group") == j["path"] and j.get("status") == "WAITING_MANUAL":
+            return existing
+        base = self._git("rev-parse", BRANCH).strip()
+        files = {}
+        for rel in outputs:
+            p = self.integ / rel
+            data = p.read_bytes() if p.exists() else None
+            files[rel] = {"sha256": hashlib.sha256(data).hexdigest() if data is not None else None}
+        packet = {"group": j["path"], "kind": j["kind"], "base_commit": base, "files": files}
+        self.set_meta(f"preimage:{j['id']}", packet)
+        return packet
+
+    def _check_preimages(self, j, outputs) -> list[str]:
+        """Re-read every output file from the integration branch and compare with the
+        stored packet. Returns the stale paths (empty = all match). A missing packet is
+        itself a rejection: never integrate a group whose base was not recorded."""
+        packet = self.meta(f"preimage:{j['id']}")
+        if not isinstance(packet, dict) or packet.get("group") != j["path"]:
+            raise ValueError("No preimage packet recorded for this group job; regenerate the prompt and retry")
+        stale = []
+        for rel in outputs:
+            p = self.integ / rel
+            data = p.read_bytes() if p.exists() else None
+            now = hashlib.sha256(data).hexdigest() if data is not None else None
+            if now != packet["files"].get(rel, {}).get("sha256"):
+                stale.append(rel)
+        return stale
+
+    def _group_context(self, j):
+        p = self.plan()
+        members = self._group_members(j)
+        files = {f["path"]: f for f in p["files"]}
+        kind = j["kind"]
+        outputs = self._group_outputs(j, members)
+        packet = self._preimage_packet(j, outputs)
+        read = lambda rel: compat.read_text(self.integ / rel) if rel else ""
+        if kind == "test":
+            members = [f for f in members if f.get("test") and f["check"] != "none"]
+        st = p["project"]["stack"]
+        parts = [f"PROJECT: {p['project'].get('name', '')} — {p['project'].get('summary', '')}",
+                 f"STACK: backend {st['backend']}; database {st['database']} (latest stable); frontend {st['frontend']}",
+                 f"PERFORMANCE BUDGET: {planlib.perf_line(p)}",
+                 f"GROUP: {j['path']} — {len(members)} files that change as one unit. Reply with one === FILE: === block "
+                 "for EACH output file below, in this order. If any file's preimage below has changed, say so instead of writing it.",
+                 "PREIMAGES (base_commit " + packet["base_commit"][:10] + "; SHA-256 of each output file's current "
+                 "content, null = new file):\n" + "\n".join(f"- {rel}: {packet['files'][rel]['sha256']}" for rel in outputs)]
+        upstream = []
+        for f in members:
+            for d in f["depends_on"]:
+                if d in {m["path"] for m in members}:
+                    continue
+                sd = read(files[d]["spec"])
+                sig = planlib.interface_digest(sd)
+                hdr = codedna.read_header(read(d), d) or codedna.leading_comment(read(d), d) or ""
+                upstream.append(f"--- {d} ---\n{hdr}\n{sig.strip()}"[:6000])
+        if upstream:
+            parts.append("UPSTREAM CONTRACTS (headers + signatures only):\n" + "\n".join(upstream))
+        for f in members:
+            own_spec = read(f["spec"])
+            block = [f"--- TARGET FILE: {f['path']} ---",
+                     f"MODULE: {f['module']} — " + next(m.get('summary', '') for m in p['modules'] if m['id'] == f['module']),
+                     f"PURPOSE: {f['purpose']}"]
+            if kind == "spec":
+                block.append("SPEC SKELETON:\n" + (own_spec or planlib.spec_skeleton(f, p)))
+            elif kind == "test":
+                block.append("SPEC:\n" + own_spec)
+            elif kind == "code":
+                block += ["SPEC:\n" + own_spec, f"TEST ({f.get('test')}):\n" + read(f.get("test"))]
+                if read(f["path"]):
+                    block.append(f"CURRENT CONTENT OF {f['path']}:\n" + read(f["path"])[:30_000])
+            parts.append("\n".join(block))
+        task = {
+            "spec": ("Write the complete 1:1 spec for EACH target file below, in the SPEC FORMAT. One spec per file; "
+                     "each must satisfy the spec checker on its own. Replace every placeholder."),
+            "test": ("Write the test file for EACH target file below, derived ONLY from its spec. The target files do "
+                     "not exist yet, so these tests must fail now and pass once they are correctly implemented. "
+                     "Every row of every example table becomes at least one test case; every Errors entry becomes a test."),
+            "code": ("Implement EACH target file below so its test passes and every spec statement holds. Implement "
+                     "the Public Interface exactly as signed; you may add private helpers but may not change or add "
+                     "public items. Every example row must hold. Use only the upstream contracts shown and the allowed "
+                     "dependencies; do not invent other project APIs."),
+        }.get(kind)
+        if task is None:
+            raise ValueError(f"Group jobs do not support kind {kind!r}")
+        if kind == "spec":
+            parts = [planlib.SPEC_GUIDE] + parts
+        picked = []
+        for out in outputs:
+            for lz in lessons.select(self._lessons(), kind, out):
+                if lz.name not in {x.name for x in picked}:
+                    picked.append(lz)
+        lz_block = lessons.render(picked)
+        if lz_block:
+            parts.append(lz_block)
+        if j["log"] and j["attempts"]:
+            if self.last_try.get(j["id"]):
+                parts.append(f"THE LAST ATTEMPT (it failed):\n" + self.last_try[j["id"]][:30_000])
+            parts.append("YOUR PREVIOUS ATTEMPT FAILED. Fix exactly this:\n" + j["log"][-10000:])
+        body = "\n\n".join(parts)
+        if len(body) > MAX_CONTEXT:
+            raise ContextTooLarge(f"This group's required context is {len(body):,} characters; the limit is {MAX_CONTEXT:,}. "
+                                  "Nothing was sent. Split the group into smaller groups, or split a file in the plan.")
+        out_list = "\n".join(f"- {rel}" for rel in outputs)
+        prompt = (f"TASK: {task}\nWork only from the context below; do not ask to see other files.\n"
+                  f"OUTPUT FILES (one === FILE: === block each, in this order):\n{out_list}\n"
+                  "Reply with exactly:\n=== FILE: <path> ===\n```\n<complete file content>\n```\n=== END ===\n"
+                  "(repeat that block once per output file)\n\n" + body)
+        return prompt, outputs
+
     def context(self, j) -> str:
+        if self._is_group_job(j):
+            return self._group_context(j)
         p = self.plan()
         files = {f["path"]: f for f in p["files"]}
         f = files[j["path"]]
@@ -603,10 +816,160 @@ class Fleet:
             self.active_worktrees.discard(str(work))
             self._drop_worktree(work)
 
+    def _check_group(self, j, outputs):
+        """Verify a whole group in ONE disposable worktree: per-file checks for every
+        member, then the whole-project suite in the same worktree (unless the F-39
+        tests-ahead skip applies). Returns (ok, log)."""
+        members = self._group_members(j)
+        if j["kind"] in ("spec", "describe"):
+            probs = []
+            for rel, content in outputs.items():
+                probs += [f"{rel}: {x}" for x in planlib.spec_problems(content)]
+            return (not probs), ("Spec check: " + ("; ".join(probs) if probs else "all required sections and rules satisfied"))
+        if j["kind"] in ("test", "chartest"):
+            for rel, content in outputs.items():
+                if rel.endswith(".py"):
+                    try:
+                        compile(content, rel, "exec")
+                    except SyntaxError as e:
+                        return False, f"The test file {rel} has a syntax error (line {e.lineno}): {e.msg}. Fix it before it can count."
+        checks = planlib.checks_for(self.integ)
+        for f in members:
+            if f["check"] == "none":
+                continue
+            if f["check"] not in checks:
+                return False, f"Check {f['check']!r} is not registered or approved in this project"
+        work = self.jobs_dir / f"{uuid.uuid4().hex[:12]}"
+        with self.db() as c:
+            c.execute("INSERT INTO worktrees VALUES(?,?,?)", (str(work), j["id"], time.time()))
+        self.active_worktrees.add(str(work))
+        try:
+            self._git("worktree", "add", "--detach", str(work), BRANCH)
+            compat.provision(self.root, work)
+            for rel, content in outputs.items():
+                dest = safe_path(work, rel)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                compat.write_source(dest, content)
+            logs = []
+            for f in members:
+                if f["check"] == "none":
+                    continue
+                argv = checks[f["check"]](f["test"])
+                with self.check_sem:
+                    rc, log = _exec(argv, work, self._env(), self.check_timeout, self.cancel)
+                if rc == 127:
+                    return False, log
+                if re.search(r"Ran 0 tests|NO TESTS RAN|running 0 tests|# tests 0\b", log):
+                    return False, f"No tests were found in {f['test']}. Write real test cases.\n" + log[-2000:]
+                if j["kind"] in ("test", "chartest"):
+                    ok, msg = initial_failure(rc, log, f["path"], f["test"])
+                    if not ok:
+                        return False, f"{f['path']}: {msg}"
+                    logs.append(f"{f['path']}: {msg.splitlines()[0]}")
+                elif rc != 0:
+                    return False, f"Check {f['check']} FAILED for {f['path']} (exit {rc}).\n" + log
+                else:
+                    logs.append(f"{f['path']}: check {f['check']} passed.")
+            if j["kind"] == "code":
+                # Whole-project suite in the same worktree — unless other files' tests are
+                # ahead of their code (F-39), in which case the checkpoint runs it later.
+                # The group's own tests do not count as "ahead": they are being checked now.
+                p = self.plan()
+                with self.db() as c:
+                    st = {r["id"]: r["status"] for r in c.execute("SELECT id,status FROM jobs")}
+                group_paths = {f["path"] for f in members}
+                ahead = [x["path"] for x in p["files"] if x["path"] not in group_paths and not x["existing"]
+                         and st.get(planlib.file_job_id("test", x["path"], p)) == "INTEGRATED"
+                         and st.get(planlib.file_job_id("code", x["path"], p)) != "INTEGRATED"]
+                if ahead:
+                    logs.append("Whole-project suite deferred to checkpoint: new tests for "
+                                f"{', '.join(ahead[:10])} intentionally fail until their code is integrated.")
+                else:
+                    suite = planlib.suite_for(self.integ)
+                    for ck in sorted({f["check"] for f in p["files"] if f["check"] in suite}):
+                        with self.check_sem:
+                            rc, out = _exec(suite[ck], work, self._env(), self.check_timeout * 2, self.cancel)
+                        if rc != 0:
+                            return False, f"Whole-project check {ck} FAILED (exit {rc}).\n" + out[-6000:]
+                        logs.append(f"Whole-project check {ck} passed.")
+            return True, "\n".join(logs)
+        finally:
+            self.active_worktrees.discard(str(work))
+            self._drop_worktree(work)
+
+    def _finish_group(self, j, outputs_list, reply_text):
+        parsed: dict[str, str] = {}
+        try:
+            parsed = extract_files(reply_text, outputs_list)
+            self.last_try[j["id"]] = reply_text
+            fixed = 0
+            for rel, content in list(parsed.items()):
+                new, n = lessons.autofix(self._lessons(), j["kind"], rel, content)
+                parsed[rel] = new
+                fixed += n
+                bad = lessons.violations(self._lessons(), j["kind"], rel, new)
+                if bad:
+                    raise ValueError(f"{rel}: known mistake from lessons/ (nothing was run): " + "; ".join(bad[:60]))
+            if j["kind"] in ("code", "test", "chartest"):
+                parsed = {rel: self._headed(j, rel, c) for rel, c in parsed.items()}
+            stale = self._check_preimages(j, outputs_list)
+            if stale:
+                raise ValueError("Stale preimage: " + ", ".join(stale) + " changed on the integration branch since "
+                                 "this group's packet was made; the whole group is rejected, nothing integrated")
+            ok, log = self._check_group(j, parsed)
+        except (ValueError, RuntimeError) as e:
+            ok, log = False, f"Reply rejected: {e}"
+            fixed = 0
+        if fixed:
+            log = f"(auto-corrected {fixed} known mistakes from lessons/ before checking)\n" + log
+        attempt_log = (self.job(j["id"])["log"] + f"\n[attempt {j['attempts']}] {log}")[-20000:]
+        if not ok and parsed:
+            for rel, content in parsed.items():
+                self._keep_attempt(f"{j['id']}:{rel}", content)
+        if ok:
+            self._integrate(j, parsed, attempt_log)
+        else:
+            self._set(j["id"], log=attempt_log, status="CHECKING")
+        return ok, attempt_log
+
+    def _run_group_job(self, jid):
+        """Group version of _run_job: same attempt loop, but one prompt, one reply and
+        one commit for the whole group. No arbiter: a group failure is a spec/test/group
+        problem, not a single-file verdict, so it goes to a person after the circuit breaker."""
+        j = self.job(jid)
+        log = j["log"]
+        while j["attempts"] < self.max_attempts:
+            if self.cancel.is_set():
+                return self._set(jid, status="QUEUED", agent="", log=log + "\nCancelled.")
+            try:
+                prompt, outputs = self.context(j)
+            except ContextTooLarge as e:
+                return self._set(jid, status="NEEDS_HUMAN", agent="", log=log + "\n" + str(e))
+            leaks = risk.scan_secrets(prompt)
+            if leaks:
+                return self._set(jid, status="NEEDS_HUMAN", agent="", log=log + "\nNot sent: possible secrets in this "
+                                 "job's context (" + ", ".join(leaks) + "). Move them to environment variables, then retry.")
+            r = self.provider.complete("You are a precise senior engineer working on exactly the files in this group.",
+                                       prompt, cancel=self.cancel, max_tokens=16000,
+                                       role=routing.KIND_ROLE.get(j["kind"], "code"), attempt=j["attempts"] + 1)
+            j["attempts"] += 1
+            self._set(jid, attempts=j["attempts"], tin=j["tin"] + r.get("input_tokens", 0),
+                      tout=j["tout"] + r.get("output_tokens", 0), status="CHECKING",
+                      agent=(self.provider.label(routing.KIND_ROLE.get(j["kind"], "code"), j["attempts"] + 1)
+                             if hasattr(self.provider, "label") else j["agent"]))
+            j = self.job(jid)
+            ok, log = self._finish_group(j, outputs, r["text"])
+            if ok:
+                return
+            j["log"] = log
+        self._fail(jid, log)
+
     def _run_job(self, jid):
         j = self.job(jid)
         if j["kind"] == "header":
             return self._header_job(j)
+        if self._is_group_job(j):
+            return self._run_group_job(jid)
         log = j["log"]
         while j["attempts"] < self.max_attempts:
             if self.cancel.is_set():
@@ -655,6 +1018,8 @@ class Fleet:
         f = next((x for x in self.plan()["files"] if x["path"] == path and not x["existing"]), None)
         if f is None:
             raise ValueError(f"{path} is not a new file of the plan")
+        if f.get("group"):
+            raise ValueError(f"{path} is in group {f['group']!r}; write the group's spec with the group spec job instead")
         probs = planlib.spec_problems(text)
         if probs:
             raise ValueError("The spec does not pass the checker: " + "; ".join(probs[:8]))
@@ -669,6 +1034,13 @@ class Fleet:
     def lessons_for(self, jid):
         """(names, prompt text) of the lessons a job would receive; for checking that scoping works."""
         j = self.job(jid)
+        if self._is_group_job(j):
+            picked = []
+            for out in self._group_outputs(j):
+                for lz in lessons.select(self._lessons(), j["kind"], out):
+                    if lz.name not in {x.name for x in picked}:
+                        picked.append(lz)
+            return [lz.name for lz in picked], lessons.render(picked)
         f = next(x for x in self.plan()["files"] if x["path"] == j["path"])
         out = {"spec": f["spec"], "describe": f["spec"], "test": f.get("test") or f["path"],
                "chartest": f.get("test") or f["path"]}.get(j["kind"], f["path"])
@@ -798,7 +1170,14 @@ class Fleet:
             return content
         if codedna.read_header(content, out_rel) or codedna.leading_comment(content, out_rel):
             return content
-        f = next(x for x in self.plan()["files"] if x["path"] == j["path"])
+        if self._is_group_job(j):
+            # A group job writes several files: head each one by its own plan entry.
+            f = next((x for x in self.plan()["files"]
+                      if out_rel in (x["path"], x.get("spec"), x.get("test"))), None)
+            if f is None:
+                return content
+        else:
+            f = next(x for x in self.plan()["files"] if x["path"] == j["path"])
         purpose = f["purpose"] if out_rel == f["path"] else f"Tests for {f['path']}."
         if style == "file-directory":
             lines = content.split("\n")
@@ -840,6 +1219,14 @@ class Fleet:
         self._git("commit", "-m", msg, cwd=self.integ)
         return self._git("rev-parse", "HEAD", cwd=self.integ).strip()
 
+    def _owner_path(self, rel: str) -> str:
+        """The plan file that owns an output path: the source file itself, or the file
+        whose spec/test it is. Falls back to the path itself."""
+        for f in self.plan()["files"]:
+            if rel in (f["path"], f.get("spec"), f.get("test")):
+                return f["path"]
+        return rel
+
     def _integrate(self, j, outputs: dict, log):
         with self.integrate_lock:
             self._set(j["id"], status="INTEGRATING")
@@ -858,12 +1245,22 @@ class Fleet:
             label = {"describe": "spec", "chartest": "test"}.get(j["kind"], j["kind"])
             if steps.exists():
                 s = compat.read_text(steps)
-                s2 = s.replace(f"- [ ] {label}: `{j['path']}`", f"- [x] {label}: `{j['path']}`")
+                # A group job ticks one STEPS line per member file; a single-file job ticks its own.
+                tick = [self._owner_path(rel) for rel in outputs] if self._is_group_job(j) else [j["path"]]
+                s2 = s
+                for owner in tick:
+                    s2 = s2.replace(f"- [ ] {label}: `{owner}`", f"- [x] {label}: `{owner}`")
                 if s2 != s:
                     compat.write_source(steps, s2); touched.append("STEPS.md")
-            self._append_devlog(f"{j['kind']} `{j['path']}` integrated (attempt {j['attempts']}, {j['agent'] or 'manual'}).")
+            if self._is_group_job(j):
+                self._append_devlog(f"{j['kind']} group `{j['path']}` integrated ({len(outputs)} files, attempt "
+                                    f"{j['attempts']}, {j['agent'] or 'manual'}).")
+                msg = f"SpecFlow group {j['kind']}: {j['path']} ({len(outputs)} files)"
+            else:
+                self._append_devlog(f"{j['kind']} `{j['path']}` integrated (attempt {j['attempts']}, {j['agent'] or 'manual'}).")
+                msg = f"SpecFlow {j['kind']}: {j['path']}"
             touched.append("DEVLOG.md")
-            commit = self._commit(f"SpecFlow {j['kind']}: {j['path']}", touched) or self._git("rev-parse", "HEAD", cwd=self.integ).strip()
+            commit = self._commit(msg, touched) or self._git("rev-parse", "HEAD", cwd=self.integ).strip()
             self._set(j["id"], status="INTEGRATED", agent="", commit_id=commit, log=log[-20000:])
 
     # ---------- manual (copy/paste) mode ----------
@@ -882,7 +1279,10 @@ class Fleet:
         _, out_rel = self.context(j)
         j["attempts"] += 1
         self._set(jid, attempts=j["attempts"], status="CHECKING")
-        ok, log = self._finish(self.job(jid), out_rel, text)
+        if isinstance(out_rel, list):   # group job: one reply, several files
+            ok, log = self._finish_group(self.job(jid), out_rel, text)
+        else:
+            ok, log = self._finish(self.job(jid), out_rel, text)
         if not ok:
             if j["attempts"] >= self.max_attempts:
                 self._fail(jid, log)
@@ -918,8 +1318,9 @@ class Fleet:
             st = {r["id"]: r["status"] for r in c.execute("SELECT id,status FROM jobs")}
         # New tests are verified to FAIL until their code lands, so a whole-project run in between proves nothing
         # and would block the batch (F-39, found running pays.bd through SpecFlow).
-        ahead = [f["path"] for f in p["files"] if not f["existing"] and st.get(f"test:{f['path']}") == "INTEGRATED"
-                 and st.get(f"code:{f['path']}") != "INTEGRATED"]
+        ahead = [f["path"] for f in p["files"] if not f["existing"]
+                 and st.get(planlib.file_job_id("test", f["path"], p)) == "INTEGRATED"
+                 and st.get(planlib.file_job_id("code", f["path"], p)) != "INTEGRATED"]
         if ahead:
             self._record(head, True, "tests-ahead-of-code", [], "Whole-project suite not run: new tests for "
                          f"{', '.join(ahead[:10])} intentionally fail until their code is integrated. Each was verified "
